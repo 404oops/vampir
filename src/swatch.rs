@@ -10,9 +10,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, ColorSpace, Context, ElementId, KeyDownEvent, MouseButton, MouseDownEvent,
-    PaintQuad, Pixels, Rgba, Window, canvas, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px,
+    AnyElement, Bounds, ColorSpace, Context, KeyDownEvent, MouseButton, MouseDownEvent, PaintQuad,
+    Pixels, Rgba, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 use crate::color::{OklchHue, oklch_to_color};
@@ -20,7 +19,7 @@ use crate::controls::{SliderTrack, WidgetContext, slider, track_probe};
 use crate::keyboard::{self, Key, Orientation};
 use crate::lighting;
 use crate::palette::{MAX_SATURATION, Palette, normalized_saturation};
-use crate::state::{ComboId, ControlHost, MOVE, TrackAxis};
+use crate::state::{ComboId, ControlHost, MOVE, Tag, TrackAxis};
 
 /// Chroma beyond this leaves the sRGB gamut for most hues and lightnesses,
 /// so the pad would have a dead region along its right edge.
@@ -158,6 +157,12 @@ fn pad_colors(hue: f64, columns: usize, rows: usize) -> Rc<[Rgba]> {
         }
     }
     colors.into()
+}
+
+/// Shortest distance around the hue circle, so 359.9° and 0° are neighbours.
+fn hue_distance(a: f64, b: f64) -> f64 {
+    let delta = (a - b).rem_euclid(360.0);
+    delta.min(360.0 - delta)
 }
 
 /// Every cell's current bounds and cached fill. Column 0 is the
@@ -379,16 +384,13 @@ pub fn swatch_grid<V: ControlHost>(
         // OKLCH triples can round to the same sRGB and still be different
         // picks, and the swatch the person clicked is the one to ring.
         let active = selected.is_some_and(|current| {
-            (current.hue - swatch.hue).abs() < 0.5
+            hue_distance(current.hue, swatch.hue) < 0.5
                 && (current.chroma - swatch.chroma).abs() < 0.005
                 && (current.lightness - swatch.lightness).abs() < 0.005
         });
         cells.push(
             div()
-                .id(ElementId::NamedInteger(
-                    format!("{id}-swatch").into(),
-                    index as u64,
-                ))
+                .id(Tag::new((id, "swatch", index)).element_id())
                 .w(px(size))
                 .h(px(size))
                 .flex_none()
@@ -404,7 +406,7 @@ pub fn swatch_grid<V: ControlHost>(
                 .relative()
                 .child(
                     keyboard::ring(
-                        ElementId::NamedInteger(format!("{id}-swatch-ring").into(), index as u64),
+                        Tag::new((id, "swatch-ring", index)).element_id(),
                         5.0,
                         palette,
                     )
@@ -441,8 +443,8 @@ pub fn hue_wheel(lightness: f64, chroma: f64) -> Vec<Oklch> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PAD_COLUMNS, PAD_GRADIENT_STRIPS, PadCache, cells_with_colors, gradient_cells, pad_colors,
-        pad_rows,
+        PAD_COLUMNS, PAD_GRADIENT_STRIPS, PadCache, cells_with_colors, gradient_cells,
+        hue_distance, pad_colors, pad_rows,
     };
     use crate::color::{channels, relative_luminance};
     use gpui::{Bounds, ColorSpace, point, px, size};
@@ -455,6 +457,13 @@ mod tests {
         rows: usize,
     ) -> Vec<(Bounds<gpui::Pixels>, gpui::Rgba)> {
         cells_with_colors(bounds, &pad_colors(hue, columns, rows), columns, rows).collect()
+    }
+
+    #[test]
+    fn hue_distance_takes_the_short_arc() {
+        assert!(hue_distance(359.9, 0.0) < 0.5);
+        assert!(hue_distance(0.0, 359.9) < 0.5);
+        assert!(hue_distance(0.0, 180.0) > 0.5);
     }
 
     #[test]

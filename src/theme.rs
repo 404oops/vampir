@@ -69,8 +69,9 @@ impl Scheme {
 pub struct Theme {
     /// The accent hue in degrees, 0 to 360.
     pub hue: f64,
-    /// Colour intensity: 0 is grey, 1 is the default and 2 is vivid.
-    /// Values are clamped to this range when deriving the palette.
+    /// Colour intensity: 0 is grey, 1 is the default and [`MAX_SATURATION`]
+    /// (3) is vivid. Values outside that range are clamped when deriving
+    /// the palette.
     pub saturation: f64,
     pub scheme: Scheme,
     /// Whether the desktop is dark right now. Kept up to date by

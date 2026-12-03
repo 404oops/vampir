@@ -59,9 +59,9 @@ pub(crate) fn modal_opacity_at(
     exit_duration: Duration,
 ) -> (f32, bool) {
     if let Some(since) = exit_at {
-        let opacity = enter_at
-            .map(|enter| ease_out_cubic(progress_at(enter, enter_duration, since)))
-            .unwrap_or(1.0);
+        let opacity = enter_at.map_or(1.0, |enter| {
+            ease_out_cubic(progress_at(enter, enter_duration, since))
+        });
         let t = progress_at(since, exit_duration, now);
         (opacity * (1.0 - ease_in_cubic(t)), t < 1.0)
     } else if let Some(since) = enter_at {

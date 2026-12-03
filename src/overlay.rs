@@ -1,16 +1,16 @@
 //! Things that float above the view: tooltips and a command palette, and
 //! the search field with results that the palette is built from.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, AnyView, App, Context, Div, ElementId, Entity, FontWeight, InteractiveElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Point, Render, Rgba, ScrollHandle, SharedString,
-    StyledText, Window, deferred, div, point, prelude::*, px,
+    AnyElement, AnyView, App, Context, Div, Entity, FontWeight, InteractiveElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Point, Render, Rgba, ScrollHandle, SharedString, StyledText,
+    Window, deferred, div, point, prelude::*, px,
 };
 
 use crate::controls::{WidgetContext, search_field};
@@ -281,53 +281,208 @@ fn command_result(command: &Command) -> SearchResult {
 
 /// How well a query matches a candidate, or `None` if it does not.
 ///
-/// Subsequence matching, the way every fuzzy finder works: the query's
-/// characters must appear in order, but not together. The score rewards
-/// matches that start a word and matches that run on from the last one, so
-/// "opf" ranks "Open File" above "Optional Prefix".
+/// Each word of the query is matched in order. A contiguous run is taken
+/// ahead of a scattered one, the same run the row highlights, so a filename
+/// extension is the match the score saw and the one drawn. The score
+/// rewards a run that starts a word — after whitespace, `-`, `_`, `.` or
+/// `/` — and a run that continues from the previous character. The
+/// candidate's length is then subtracted, so "Open" outranks "Opened"
+/// without a word-start bonus having to do it.
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
-    if query.chars().all(char::is_whitespace) {
+    let query = FoldedQuery::new(query);
+    if query.is_empty() {
         return Some(0);
     }
-    fuzzy_score_normalized(&query.to_lowercase(), candidate)
+    query.score(&Folded::new(candidate))
 }
 
-fn fuzzy_score_normalized(query: &str, candidate: &str) -> Option<i32> {
-    if query.chars().all(char::is_whitespace) {
-        return Some(0);
-    }
-    let candidate_lower = candidate.to_lowercase();
-    let mut haystack = candidate_lower.chars().enumerate();
-    let mut score = 0i32;
-    let mut last_index: Option<usize> = None;
-    let mut previous = None;
+/// One case fold for scoring and highlighting. A scalar that lowercases to
+/// several characters (`ß` → `ss`, `İ` → `i` + dot) occupies several folded
+/// positions and one source range, so the two paths cannot disagree about
+/// whether it matched.
+#[derive(Clone, Copy)]
+struct FoldedChar {
+    ch: char,
+    source_start: usize,
+    source_end: usize,
+    /// Previous source character is a word boundary, or this is the start.
+    starts_word: bool,
+    /// Previous source character is not alphanumeric, or this is the start.
+    /// Detail lines use this broader boundary.
+    detail_word: bool,
+}
 
-    for needle in query.chars() {
-        if needle.is_whitespace() {
-            continue;
-        }
-        loop {
-            let (index, ch) = haystack.next()?;
-            let starts_word = previous.is_none_or(|previous: char| {
-                previous.is_whitespace() || previous == '-' || previous == '_'
-            });
+#[derive(Default)]
+struct Folded {
+    chars: Vec<FoldedChar>,
+    /// Source characters, not folded ones: the length penalty counts what
+    /// the person reads.
+    source_chars: i32,
+}
+
+impl Folded {
+    fn new(text: &str) -> Self {
+        let mut folded = Self::default();
+        folded.refold(text);
+        folded
+    }
+
+    /// Replaces the contents with `text`, keeping the allocation, so one
+    /// buffer serves every candidate in a list.
+    fn refold(&mut self, text: &str) {
+        self.chars.clear();
+        self.source_chars = 0;
+        let mut buf = [0u8; 4];
+        let mut previous = None;
+        for (start, ch) in text.char_indices() {
+            self.source_chars += 1;
+            let end = start + ch.len_utf8();
+            let starts_word = previous.is_none_or(is_word_boundary);
+            let detail_word = previous.is_none_or(|previous: char| !previous.is_alphanumeric());
             previous = Some(ch);
-            if ch != needle {
+            if ch.is_ascii() {
+                self.chars.push(FoldedChar {
+                    ch: ch.to_ascii_lowercase(),
+                    source_start: start,
+                    source_end: end,
+                    starts_word,
+                    detail_word,
+                });
                 continue;
             }
-            // Starting a word is the strongest signal that this is the
-            // match the person meant.
-            score += if starts_word { 12 } else { 2 };
-            if last_index == Some(index.saturating_sub(1)) {
-                score += 6;
+            let encoded = ch.encode_utf8(&mut buf);
+            let mut first = true;
+            for folded in encoded.to_lowercase().chars() {
+                self.chars.push(FoldedChar {
+                    ch: folded,
+                    source_start: start,
+                    source_end: end,
+                    starts_word: first && starts_word,
+                    detail_word: first && detail_word,
+                });
+                first = false;
             }
-            last_index = Some(index);
-            break;
         }
     }
-    // Among equally good matches, the shortest candidate is the one that
-    // most nearly *is* the query.
-    Some(score - (candidate.chars().count() as i32 / 8))
+}
+
+fn is_word_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '-' | '_' | '.' | '/')
+}
+
+/// A query's words, folded once for however many candidates it is scored
+/// against.
+struct FoldedQuery {
+    words: Vec<Folded>,
+}
+
+impl FoldedQuery {
+    fn new(query: &str) -> Self {
+        Self {
+            words: query.split_whitespace().map(Folded::new).collect(),
+        }
+    }
+
+    /// Only whitespace, which matches everything with no ranking.
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// Match score before the length penalty. `None` when a word is absent.
+    fn raw_match(&self, hay: &Folded) -> Option<i32> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut cursor = 0;
+        let mut score = 0i32;
+        for needle in &self.words {
+            let (next, word_score) = place_word(needle, hay, cursor)?;
+            cursor = next;
+            score += word_score;
+        }
+        Some(score)
+    }
+
+    fn score(&self, hay: &Folded) -> Option<i32> {
+        self.raw_match(hay).map(|score| score - hay.source_chars)
+    }
+}
+
+fn place_word(needle: &Folded, hay: &Folded, from: usize) -> Option<(usize, i32)> {
+    let n = needle.chars.len();
+    if n == 0 {
+        return Some((from, 0));
+    }
+    let chars = &hay.chars;
+    if chars.len().saturating_sub(from) >= n
+        && let Some(start) = (from..=chars.len() - n).find(|&start| {
+            needle
+                .chars
+                .iter()
+                .zip(&chars[start..start + n])
+                .all(|(wanted, have)| wanted.ch == have.ch)
+        })
+    {
+        return Some((start + n, run_score(&chars[start..start + n])));
+    }
+    let mut last = None;
+    let mut score = 0i32;
+    let mut cursor = from;
+    for wanted in &needle.chars {
+        let offset = chars[cursor..]
+            .iter()
+            .position(|have| have.ch == wanted.ch)?;
+        let index = cursor + offset;
+        let have = &chars[index];
+        score += if have.starts_word { 12 } else { 2 };
+        if index > 0 && last == Some(index - 1) {
+            score += 6;
+        }
+        last = Some(index);
+        cursor = index + 1;
+    }
+    Some((cursor, score))
+}
+
+fn run_score(run: &[FoldedChar]) -> i32 {
+    let mut score = if run[0].starts_word { 12 } else { 2 };
+    for have in &run[1..] {
+        score += if have.starts_word { 12 } else { 2 };
+        score += 6;
+    }
+    score
+}
+
+/// Label score when the label contains the query, otherwise the same match
+/// against `group + label` with the penalty still taken from the label.
+/// A group qualifies a command; its length does not push the command down.
+///
+/// `label` and `grouped` are scratch buffers reused across a whole list.
+fn command_score(
+    query: &FoldedQuery,
+    command: &Command,
+    label: &mut Folded,
+    grouped: &mut Folded,
+) -> Option<i32> {
+    label.refold(&command.label);
+    if let Some(score) = query.score(label) {
+        return Some(score);
+    }
+    let group = command.group.as_deref()?;
+    grouped.refold(group);
+    // The group and the label are separate words. Without a boundary here
+    // a query could run from the end of one into the start of the other.
+    grouped.chars.push(FoldedChar {
+        ch: ' ',
+        source_start: 0,
+        source_end: 0,
+        starts_word: false,
+        detail_word: false,
+    });
+    grouped.chars.extend_from_slice(&label.chars);
+    query
+        .raw_match(grouped)
+        .map(|score| score - label.source_chars)
 }
 
 /// Commands matching a query, best first. Ties keep their original order,
@@ -344,20 +499,18 @@ fn matching_commands<'a>(
     query: &str,
     commands: &'a [Command],
 ) -> impl Iterator<Item = &'a Command> {
-    let empty = query.chars().all(char::is_whitespace);
+    let query = FoldedQuery::new(query);
+    let empty = query.is_empty();
     let mut scored: Vec<(i32, usize, &Command)> = if empty {
         Vec::new()
     } else {
-        let query = query.to_lowercase();
+        let (mut label, mut grouped) = (Folded::default(), Folded::default());
         commands
             .iter()
             .enumerate()
             .filter_map(|(index, command)| {
-                let haystack = match &command.group {
-                    Some(group) => Cow::Owned(format!("{group} {}", command.label)),
-                    None => Cow::Borrowed(command.label.as_ref()),
-                };
-                fuzzy_score_normalized(&query, &haystack).map(|score| (score, index, command))
+                command_score(&query, command, &mut label, &mut grouped)
+                    .map(|score| (score, index, command))
             })
             .collect()
     };
@@ -375,6 +528,65 @@ pub(crate) fn command_results(query: &str, commands: &[Command]) -> Vec<SearchRe
         .collect()
 }
 
+/// One list's filtered rows, kept until its query or its commands change.
+pub(crate) struct CommandRowCache {
+    id: &'static str,
+    query: SharedString,
+    fingerprint: u64,
+    rows: Rc<[SearchResult]>,
+}
+
+fn command_fingerprint(commands: &[Command]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    commands.len().hash(&mut hasher);
+    for command in commands {
+        command.id.hash(&mut hasher);
+        command.label.hash(&mut hasher);
+        command.group.hash(&mut hasher);
+        command.shortcut.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Rows for `id`, reused while the query and the commands are the ones
+/// already scored. A palette reveal repaints for 140ms; scoring again on
+/// each of those frames does not change the list.
+pub(crate) fn cached_command_results(
+    state: &ControlState,
+    id: &'static str,
+    query: &SharedString,
+    commands: &[Command],
+) -> Rc<[SearchResult]> {
+    let fingerprint = command_fingerprint(commands);
+    let mut cache = state.command_rows.borrow_mut();
+    if let Some(index) = cache.iter().position(|entry| entry.id == id) {
+        let entry = &mut cache[index];
+        if entry.query == *query && entry.fingerprint == fingerprint {
+            return entry.rows.clone();
+        }
+        let rows: Rc<[SearchResult]> = command_results(query, commands).into();
+        entry.query = query.clone();
+        entry.fingerprint = fingerprint;
+        entry.rows = rows.clone();
+        return rows;
+    }
+    let rows: Rc<[SearchResult]> = command_results(query, commands).into();
+    cache.push(CommandRowCache {
+        id,
+        query: query.clone(),
+        fingerprint,
+        rows: rows.clone(),
+    });
+    rows
+}
+
+/// A short search list draws every row. Past this many, the list scrolls
+/// and only the window around the scroll is built.
+fn search_list_windows(count: usize) -> bool {
+    let pitch = COMMAND_ROW_HEIGHT + ROW_GAP;
+    count as f32 * pitch > INLINE_RESULT_MAX_HEIGHT + ROW_GAP
+}
+
 /// Results matching a query, best first within each section, for a host
 /// that would rather rank with [`fuzzy_score`] than with its own measure
 /// before handing them to [`ranked_search_list`] or
@@ -388,16 +600,18 @@ pub(crate) fn command_results(query: &str, commands: &[Command]) -> Vec<SearchRe
 /// empty query keeps source order within each section and puts sections in
 /// their first-seen order.
 pub fn rank_results(query: &str, results: &[SearchResult]) -> Vec<SearchResult> {
-    let empty = query.chars().all(char::is_whitespace);
-    let query = query.to_lowercase();
+    let query = FoldedQuery::new(query);
+    let empty = query.is_empty();
     // Scored on the label alone: it is what the person reads and
     // abbreviates, and the score's length penalty would otherwise let a
     // long detail line push a result down. A result that matches only
     // through its detail or section still qualifies, after every result
     // whose label matched, in the order it came.
     let mut searchable = String::new();
+    let mut folded = Folded::default();
     let mut rank = |result: &SearchResult| -> Option<Option<i32>> {
-        if let Some(score) = fuzzy_score_normalized(&query, &result.label) {
+        folded.refold(&result.label);
+        if let Some(score) = query.score(&folded) {
             return Some(Some(score));
         }
         if result.detail.is_none() && result.section.is_none() {
@@ -416,7 +630,8 @@ pub fn rank_results(query: &str, results: &[SearchResult]) -> Vec<SearchResult> 
             searchable.push(' ');
             searchable.push_str(part);
         }
-        fuzzy_score_normalized(&query, &searchable).map(|_| None)
+        folded.refold(&searchable);
+        query.raw_match(&folded).map(|_| None)
     };
     type Run<'a> = Vec<(Option<i32>, &'a SearchResult)>;
     let mut sections: Vec<(Option<&str>, Run)> = Vec::new();
@@ -449,7 +664,7 @@ pub fn rank_results(query: &str, results: &[SearchResult]) -> Vec<SearchResult> 
 }
 
 /// Which line of a row is being emphasised.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Line {
     Label,
     Detail,
@@ -467,33 +682,40 @@ fn matched_ranges(text: &str, query: &str, line: Line) -> Vec<Range<usize>> {
     if query.trim().is_empty() {
         return Vec::new();
     }
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let same = |a: char, b: char| a.to_lowercase().eq(b.to_lowercase());
+    let hay = Folded::new(text);
     let mut ranges: Vec<Range<usize>> = Vec::new();
-    let byte_at = |index: usize| chars.get(index).map_or(text.len(), |ch| ch.0);
     for word in query.split_whitespace() {
-        let needle: Vec<char> = word.chars().collect();
-        let starts_word = |start: usize| start == 0 || !chars[start - 1].1.is_alphanumeric();
-        let whole = (0..=chars.len().saturating_sub(needle.len())).find(|&start| {
-            start + needle.len() <= chars.len()
-                && (line == Line::Label || starts_word(start))
-                && needle
+        let needle = Folded::new(word);
+        let n = needle.chars.len();
+        if n == 0 {
+            continue;
+        }
+        let whole = (hay.chars.len() >= n).then(|| {
+            (0..=hay.chars.len() - n).find(|&start| {
+                needle
+                    .chars
                     .iter()
-                    .enumerate()
-                    .all(|(offset, &ch)| same(chars[start + offset].1, ch))
+                    .zip(&hay.chars[start..start + n])
+                    .all(|(wanted, have)| wanted.ch == have.ch)
+                    && (line == Line::Label || hay.chars[start].detail_word)
+            })
         });
-        if let Some(start) = whole {
-            ranges.push(byte_at(start)..byte_at(start + needle.len()));
+        if let Some(start) = whole.flatten() {
+            ranges.push(hay.chars[start].source_start..hay.chars[start + n - 1].source_end);
         } else if line == Line::Label {
             // A failed abbreviation must not leave its matched prefix highlighted.
             let checkpoint = ranges.len();
             let mut from = 0;
-            for &ch in &needle {
-                let Some(index) = (from..chars.len()).find(|&i| same(chars[i].1, ch)) else {
+            for wanted in &needle.chars {
+                let Some(offset) = hay.chars[from..]
+                    .iter()
+                    .position(|have| have.ch == wanted.ch)
+                else {
                     ranges.truncate(checkpoint);
                     break;
                 };
-                ranges.push(byte_at(index)..byte_at(index + 1));
+                let index = from + offset;
+                ranges.push(hay.chars[index].source_start..hay.chars[index].source_end);
                 from = index + 1;
             }
         }
@@ -557,17 +779,15 @@ fn row_layout(results: &[SearchResult]) -> Vec<RowPlacement> {
         .iter()
         .map(|result| {
             let section = result.section.as_deref();
-            let heading = section.is_some() && section != previous;
+            let heading_section = section.filter(|_| section != previous);
             previous = section;
-            let heading_run = if heading {
-                let count = runs
-                    .entry(section.expect("a heading has a section"))
-                    .or_default();
+            let (heading, heading_run) = if let Some(section) = heading_section {
+                let count = runs.entry(section).or_default();
                 let run = *count;
                 *count += 1;
-                run
+                (true, run)
             } else {
-                0
+                (false, 0)
             };
             if heading {
                 top += SECTION_HEIGHT + ROW_GAP;
@@ -601,63 +821,29 @@ fn arrival(state: &ControlState, key: Tag, fresh: bool) -> f32 {
     }
 }
 
-/// The rows of a result list in the order given, and where each result
-/// sits. Section names are quiet headings rather than rows; only results
-/// take a keyboard step. `emphasis` is the text to pick out in each row.
+/// The rows of a result list in the order given. Section names are quiet
+/// headings rather than rows; only results take a keyboard step.
 fn result_rows<V: ControlHost>(
     id: &'static str,
-    emphasis: &str,
     results: &[SearchResult],
     highlighted: usize,
     ctx: WidgetContext<'_, '_, '_, V>,
     on_activate: &Activate<V>,
-) -> (Vec<AnyElement>, Vec<Range<f32>>) {
-    let WidgetContext { palette, view, cx } = ctx;
-    let state = view.control_state();
-    let fresh = !state.present(id);
-    let has_leading = results.iter().any(|result| result.leading.is_some());
-    let mut elements: Vec<AnyElement> = Vec::with_capacity(results.len());
-    let mut extents = Vec::with_capacity(results.len());
-    for (index, (result, placement)) in results.iter().zip(row_layout(results)).enumerate() {
-        if placement.heading
-            && let Some(section) = &result.section
-        {
-            // Keyed by the section, and by which of its runs this is should
-            // a host split one, rather than by the result under it: whichever
-            // result leads the run, it is the same heading, and it fades in
-            // once and slides with the rows.
-            let key = |part: &'static str| Tag::new((id, part, section, placement.heading_run));
-            let shown = arrival(state, key("section-shown"), fresh);
-            let top = placement.top - SECTION_HEIGHT - ROW_GAP;
-            let offset = state.tween(key("section-place"), top, MOVE) - top;
-            elements.push(section_heading(
-                section,
-                has_leading,
-                shown,
-                offset,
-                palette,
-            ));
-        }
-        let cx: &mut Context<V> = &mut *cx;
-        let look = RowLook {
-            active: index == highlighted,
-            has_leading,
-            fresh,
-            palette,
-        };
-        elements.push(result_row(
+) -> Vec<AnyElement> {
+    let placements = row_layout(results);
+    build_result_rows(
+        VisibleRows {
             id,
-            result,
-            emphasis,
-            &placement,
-            look,
-            state,
-            cx,
-            on_activate.clone(),
-        ));
-        extents.push(placement.top..placement.top + placement.height);
-    }
-    (elements, extents)
+            emphasis: "",
+            results,
+            placements: &placements,
+            visible: 0..results.len(),
+            highlighted,
+            positioned: false,
+        },
+        ctx,
+        on_activate,
+    )
 }
 
 /// Keep one viewport of spare rows on either side, so a wheel step or a
@@ -672,46 +858,69 @@ fn visible_result_range(placements: &[RowPlacement], offset: f32, viewport: f32)
         ..placements.partition_point(|row| row.top <= end)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn visible_result_rows<V: ControlHost>(
+struct VisibleRows<'a> {
     id: &'static str,
-    emphasis: &str,
-    results: &[SearchResult],
-    placements: &[RowPlacement],
+    emphasis: &'a str,
+    results: &'a [SearchResult],
+    placements: &'a [RowPlacement],
     visible: Range<usize>,
     highlighted: usize,
+    positioned: bool,
+}
+
+fn build_result_rows<V: ControlHost>(
+    slice: VisibleRows<'_>,
     ctx: WidgetContext<'_, '_, '_, V>,
     on_activate: &Activate<V>,
 ) -> Vec<AnyElement> {
+    let VisibleRows {
+        id,
+        emphasis,
+        results,
+        placements,
+        visible,
+        highlighted,
+        positioned,
+    } = slice;
     let WidgetContext { palette, view, cx } = ctx;
     let state = view.control_state();
     let fresh = !state.present(id);
     let has_leading = results.iter().any(|result| result.leading.is_some());
-    let mut elements = Vec::with_capacity(2 * visible.len());
+    let place = |top: f32, child: AnyElement| -> AnyElement {
+        if positioned {
+            div()
+                .absolute()
+                .top(px(top))
+                .left_0()
+                .right_0()
+                .child(child)
+                .into_any_element()
+        } else {
+            child
+        }
+    };
+    let mut elements = Vec::with_capacity(if positioned {
+        2 * visible.len()
+    } else {
+        visible.len()
+    });
     for index in visible {
         let (result, placement) = (&results[index], &placements[index]);
         if placement.heading
             && let Some(section) = &result.section
         {
+            // Keyed by the section, and by which of its runs this is should
+            // a host split one, rather than by the result under it: whichever
+            // result leads the run, it is the same heading, and it fades in
+            // once and slides with the rows.
             let key = |part: &'static str| Tag::new((id, part, section, placement.heading_run));
             let shown = arrival(state, key("section-shown"), fresh);
             let top = placement.top - SECTION_HEIGHT - ROW_GAP;
             let offset = state.tween(key("section-place"), top, MOVE) - top;
-            elements.push(
-                div()
-                    .absolute()
-                    .top(px(top))
-                    .left_0()
-                    .right_0()
-                    .child(section_heading(
-                        section,
-                        has_leading,
-                        shown,
-                        offset,
-                        palette,
-                    ))
-                    .into_any_element(),
-            );
+            elements.push(place(
+                top,
+                section_heading(section, has_leading, shown, offset, palette),
+            ));
         }
         let look = RowLook {
             active: index == highlighted,
@@ -719,24 +928,18 @@ fn visible_result_rows<V: ControlHost>(
             fresh,
             palette,
         };
-        elements.push(
-            div()
-                .absolute()
-                .top(px(placement.top))
-                .left_0()
-                .right_0()
-                .child(result_row(
-                    id,
-                    result,
-                    emphasis,
-                    placement,
-                    look,
-                    state,
-                    cx,
-                    on_activate.clone(),
-                ))
-                .into_any_element(),
-        );
+        elements.push(place(
+            placement.top,
+            result_row(
+                id,
+                result,
+                emphasis,
+                placement,
+                look,
+                WidgetContext { palette, view, cx },
+                on_activate.clone(),
+            ),
+        ));
     }
     elements
 }
@@ -781,17 +984,17 @@ struct RowLook {
 
 /// One row of a result list or a command list: the same chrome for both,
 /// so a command palette and a results palette cannot drift apart.
-#[allow(clippy::too_many_arguments)]
 fn result_row<V: ControlHost>(
     id: &'static str,
     result: &SearchResult,
     emphasis: &str,
     placement: &RowPlacement,
     look: RowLook,
-    state: &ControlState,
-    cx: &mut Context<V>,
+    ctx: WidgetContext<'_, '_, '_, V>,
     on_activate: Activate<V>,
 ) -> AnyElement {
+    let WidgetContext { view, cx, .. } = ctx;
+    let state = view.control_state();
     let RowLook {
         active,
         has_leading,
@@ -809,7 +1012,7 @@ fn result_row<V: ControlHost>(
     let offset = state.tween(key("place"), placement.top, MOVE) - placement.top;
     let picked = result.id.clone();
     div()
-        .id(ElementId::Name(format!("{id}-result-{}", result.id).into()))
+        .id(Tag::new((id, "result", &result.id)).element_id())
         .relative()
         .top(px(offset))
         .opacity(shown)
@@ -904,7 +1107,7 @@ pub fn command_list<V: ControlHost>(
     // anything else with it.
     let results: Vec<SearchResult> = matches.iter().map(command_result).collect();
     let on_activate: Activate<V> = Rc::new(on_activate);
-    let (rows, _) = result_rows(id, "", &results, highlighted, ctx, &on_activate);
+    let rows = result_rows(id, &results, highlighted, ctx, &on_activate);
     // Clipped, so a row sliding up from where it was emerges from the list's
     // edge instead of crossing whatever sits below it.
     div()
@@ -931,7 +1134,6 @@ pub(crate) type Activate<V> = Rc<dyn Fn(&mut V, SharedString, &mut Window, &mut 
 /// Enter it has nothing to submit to, so it passes them on, and they are
 /// caught here on the element that holds the field — which is also why they
 /// only work while the field has the keyboard.
-#[allow(clippy::too_many_arguments)]
 pub fn search_list<V: ControlHost>(
     id: &'static str,
     query: &Entity<TextInput>,
@@ -943,26 +1145,60 @@ pub fn search_list<V: ControlHost>(
     let palette = ctx.palette;
     let on_activate: Activate<V> = Rc::new(on_activate);
     let text = query.read(ctx.cx).shared_text();
-    let matches = fuzzy_filter(&text, items);
-    let ids: Rc<[SharedString]> = matches.iter().map(|command| command.id.clone()).collect();
-    let (highlighted, _) = ctx.view.control_state().follow_list(id, &text, &ids);
-    let rows = {
-        let on_activate = on_activate.clone();
-        command_list(
+    let matches = cached_command_results(ctx.view.control_state(), id, &text, items);
+    if search_list_windows(matches.len()) {
+        let list = result_list(
             id,
+            &text,
+            "",
             &matches,
-            highlighted,
+            INLINE_RESULT_MAX_HEIGHT,
             ctx.reborrow(),
-            move |view, id, window, cx| on_activate(view, id, window, cx),
-        )
-    };
+            on_activate.clone(),
+        );
+        let state = ctx.view.control_state();
+        let cx: &mut Context<V> = &mut *ctx.cx;
+        let element = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(search_field(id, query, palette, window, cx))
+            .child(result_viewport(
+                id,
+                list.elements,
+                &list.navigation,
+                "No matching commands",
+                (Palette::transparent(), Palette::transparent()),
+                palette,
+                state,
+            ));
+        return list_keys(
+            element,
+            id,
+            list.ids,
+            Some(list.navigation),
+            cx,
+            on_activate,
+        );
+    }
+    let ids: Rc<[SharedString]> = matches.iter().map(|result| result.id.clone()).collect();
+    let (highlighted, _) = ctx.view.control_state().follow_list(id, &text, &ids);
+    let on_rows = on_activate.clone();
+    let rows = result_rows(id, &matches, highlighted, ctx.reborrow(), &on_rows);
     let cx: &mut Context<V> = &mut *ctx.cx;
     let list = div()
         .flex()
         .flex_col()
         .gap(px(6.0))
         .child(search_field(id, query, palette, window, cx))
-        .child(rows);
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(ROW_GAP))
+                .overflow_hidden()
+                .children(rows),
+        );
     list_keys(list, id, ids, None, cx, on_activate)
 }
 
@@ -1043,7 +1279,6 @@ pub(crate) struct ResultList {
 
 /// Draws a scrolling result list, keeping the keyboard's row on its result
 /// as the results change and the list's scroll in step with the row.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn result_list<V: ControlHost>(
     id: &'static str,
     query: &str,
@@ -1083,13 +1318,16 @@ pub(crate) fn result_list<V: ControlHost>(
         f32::from(navigation.scroll.offset().y),
         viewport,
     );
-    let elements = visible_result_rows(
-        id,
-        emphasis,
-        results,
-        &placements,
-        visible,
-        highlighted,
+    let elements = build_result_rows(
+        VisibleRows {
+            id,
+            emphasis,
+            results,
+            placements: &placements,
+            visible,
+            highlighted,
+            positioned: true,
+        },
         ctx,
         &on_activate,
     );
@@ -1116,7 +1354,7 @@ fn result_viewport(
         .relative()
         .child(
             div()
-                .id(ElementId::Name(format!("{id}-list").into()))
+                .id(Tag::new((id, "list")).element_id())
                 .max_h(px(navigation.max_height))
                 .flex()
                 .flex_col()
@@ -1346,7 +1584,6 @@ fn closing_palette<V: ControlHost>(
 /// on Enter or a clicked one, and closes on Escape or a press on the scrim.
 /// It closes before a command runs, handing the keyboard back where it was,
 /// so a command that opens something starts from the right place.
-#[allow(clippy::too_many_arguments)]
 pub fn command_palette<V: ControlHost>(
     id: ComboId,
     query: &Entity<TextInput>,
@@ -1357,7 +1594,7 @@ pub fn command_palette<V: ControlHost>(
 ) -> Option<impl IntoElement> {
     let opened_at = palette_opened_at(ctx.view.control_state(), id)?;
     let text = query.read(ctx.cx).shared_text();
-    let matches = command_results(&text, commands);
+    let matches = cached_command_results(ctx.view.control_state(), id, &text, commands);
     let on_activate = closing_palette(on_activate);
     let list = result_list(
         id,
@@ -1369,11 +1606,13 @@ pub fn command_palette<V: ControlHost>(
         on_activate.clone(),
     );
     Some(palette_with_results(
-        id,
+        PaletteContent {
+            id,
+            query,
+            list,
+            empty_message: "No matching commands",
+        },
         opened_at,
-        query,
-        list,
-        "No matching commands",
         ctx,
         window,
         on_activate,
@@ -1384,7 +1623,6 @@ pub fn command_palette<V: ControlHost>(
 /// [`command_palette`] in every way that concerns opening, the keyboard and
 /// closing, whose rows are [`SearchResult`]s, kept on their result as the
 /// results change, exactly as in [`ranked_search_list`].
-#[allow(clippy::too_many_arguments)]
 pub fn ranked_command_palette<V: ControlHost>(
     id: ComboId,
     query: &Entity<TextInput>,
@@ -1406,30 +1644,36 @@ pub fn ranked_command_palette<V: ControlHost>(
         on_activate.clone(),
     );
     Some(palette_with_results(
-        id,
+        PaletteContent {
+            id,
+            query,
+            list,
+            empty_message: "No results",
+        },
         opened_at,
-        query,
-        list,
-        "No results",
         ctx,
         window,
         on_activate,
     ))
 }
 
+pub(crate) struct PaletteContent<'a> {
+    pub(crate) id: ComboId,
+    pub(crate) query: &'a Entity<TextInput>,
+    pub(crate) list: ResultList,
+    pub(crate) empty_message: &'static str,
+}
+
 /// The palette shell and its keyboard contract are shared by fuzzy commands
 /// and host-ranked results, so they cannot drift on Escape, scrim or focus.
-#[allow(clippy::too_many_arguments)]
 fn palette_with_results<V: ControlHost>(
-    id: ComboId,
+    content: PaletteContent<'_>,
     opened_at: Instant,
-    query: &Entity<TextInput>,
-    list: ResultList,
-    empty_message: &'static str,
     ctx: WidgetContext<'_, '_, '_, V>,
     window: &Window,
     on_activate: Activate<V>,
 ) -> impl IntoElement {
+    let id = content.id;
     let WidgetContext { palette, view, cx } = ctx;
     // The panel arrives the way a menu does: the same reveal, a short drift
     // down into place.
@@ -1438,10 +1682,7 @@ fn palette_with_results<V: ControlHost>(
         view.control_state().scaled(COMBO_REVEAL),
     ));
     let panel = palette_panel(
-        id,
-        query,
-        list,
-        empty_message,
+        content,
         WidgetContext { palette, view, cx },
         window,
         on_activate,
@@ -1463,7 +1704,7 @@ fn palette_with_results<V: ControlHost>(
     .shadow(lighting::panel(palette.is_dark));
     deferred(
         div()
-            .id(ElementId::Name(format!("{id}-scrim").into()))
+            .id(Tag::new((id, "scrim")).element_id())
             .absolute()
             .inset_0()
             .flex()
@@ -1520,17 +1761,19 @@ pub(crate) fn palette_panel_height(list: &ResultList) -> f32 {
 /// The overlay places it over a scrim; the command bar window fills itself
 /// with it. One implementation, so the two cannot drift on keys, focus or
 /// results.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn palette_panel<V: ControlHost>(
-    id: ComboId,
-    query: &Entity<TextInput>,
-    list: ResultList,
-    empty_message: &'static str,
+    content: PaletteContent<'_>,
     ctx: WidgetContext<'_, '_, '_, V>,
     window: &Window,
     on_activate: Activate<V>,
     on_dismiss: Dismissed<V>,
 ) -> Div {
+    let PaletteContent {
+        id,
+        query,
+        list,
+        empty_message,
+    } = content;
     let WidgetContext { palette, view, cx } = ctx;
     let state = view.control_state();
     let fill = palette_fill(palette);
@@ -1564,6 +1807,50 @@ pub(crate) fn palette_panel<V: ControlHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_word_outranks_the_same_run_with_a_tail() {
+        let open = fuzzy_score("open", "Open").expect("matches");
+        let opened = fuzzy_score("open", "Opened").expect("matches");
+        assert!(open > opened, "Open ({open}) should beat Opened ({opened})");
+    }
+
+    #[test]
+    fn an_extension_outranks_the_same_letters_later_in_a_longer_name() {
+        let file = fuzzy_score("pdf", "report.pdf").expect("matches");
+        let export = fuzzy_score("pdf", "Export as PDF").expect("matches");
+        assert!(
+            file > export,
+            "report.pdf ({file}) should beat Export as PDF ({export})"
+        );
+        assert_eq!(
+            matched_ranges("report.pdf", "pdf", Line::Label),
+            vec![7..10]
+        );
+    }
+
+    #[test]
+    fn command_rows_are_reused_until_the_query_or_a_label_changes() {
+        let state = ControlState::new();
+        let query = SharedString::from("pdf");
+        let commands = vec![
+            Command::new("report", "report.pdf"),
+            Command::new("export", "Export as PDF"),
+        ];
+        let first = cached_command_results(&state, "files", &query, &commands);
+        let again = cached_command_results(&state, "files", &query, &commands);
+        assert!(Rc::ptr_eq(&first, &again));
+        let mut renamed = commands;
+        renamed[0].label = "report-v2.pdf".into();
+        let changed = cached_command_results(&state, "files", &query, &renamed);
+        assert!(!Rc::ptr_eq(&first, &changed));
+    }
+
+    #[test]
+    fn a_short_search_list_stays_inline() {
+        assert!(!search_list_windows(8));
+        assert!(search_list_windows(11));
+    }
 
     #[test]
     fn word_starts_outrank_scattered_letters() {
@@ -1764,10 +2051,11 @@ mod tests {
         };
         let all: Vec<SharedString> = sources.iter().map(|result| result.id.clone()).collect();
         assert_eq!(ids(""), all);
-        // Equal scores, so the sections keep the order they came in.
+        // "Design notes" is a character shorter than the other two labels,
+        // so History leads. The other two tie and keep source order.
         assert_eq!(
             ids("design"),
-            ["tab-design", "bookmark-system", "history-notes"]
+            ["history-notes", "tab-design", "bookmark-system"]
         );
         // Through the section alone, in source order.
         assert_eq!(
@@ -1807,7 +2095,9 @@ mod tests {
             .into_iter()
             .map(|result| result.id)
             .collect();
-        assert_eq!(ranked, ["long", "short", "detail-only"]);
+        // The long detail does not count. The shorter label does, and a
+        // detail-only match stays after every label match.
+        assert_eq!(ranked, ["short", "long", "detail-only"]);
     }
 
     #[test]

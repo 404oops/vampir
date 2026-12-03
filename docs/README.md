@@ -6,6 +6,8 @@ Use the guide that matches what you are doing:
 
 | | |
 |---|---|
+| [**Rust practices**](rust-practices.md) | Efficient, maintainable Rust hosts: ownership, hot paths, resource lifetimes and measurement. |
+| [**App recipes**](app-recipes.md) | Start here when composing an app: layouts, radio buttons, columns, window sizes and footers. |
 | [**Hosting**](hosting.md) | Wiring the toolkit into a view: the `ControlHost` impl, pumping drags from the root, asking for frames, and how ids work. Read this first if you are using Vampir. |
 | [**Widgets**](widgets.md) | What is in the crate and what each thing is for. |
 | [**Keyboard and focus**](keyboard.md) | How every control is reached and operated from the keyboard, what the host has to bind, and where the focus ring goes. |

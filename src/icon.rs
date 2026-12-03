@@ -92,8 +92,7 @@ impl AppIcon {
     ///
     /// Does nothing on the other platforms, which take their icon somewhere
     /// this cannot reach: see the module docs.
-    #[allow(unused_variables)]
-    pub fn install(self, cx: &gpui::App) {
+    pub fn install(self, _cx: &gpui::App) {
         #[cfg(target_os = "macos")]
         install_macos(self.png);
     }
@@ -165,7 +164,7 @@ fn install_macos(png: &[u8]) {
         canvas.unlockFocus();
     }
 
-    // Safe: on the main thread, with an image that outlives the call.
+    // SAFETY: on the main thread, with an image that outlives the call.
     unsafe {
         NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&canvas));
     }

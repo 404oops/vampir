@@ -512,6 +512,10 @@ pub struct ControlState {
     /// One scroll handle per pop-up list, so a list can read its own offset
     /// and fade its edges. Same reasoning as `focus_handles`.
     scroll_handles: RefCell<TagMap<ScrollHandle>>,
+    /// Filtered command rows for one palette or search list. Replaced when
+    /// its query or commands change, and one entry per list id, so a reveal
+    /// that repaints does not score the same list on every frame.
+    pub(crate) command_rows: RefCell<Vec<crate::overlay::CommandRowCache>>,
 
     /// The pop-up list that is open, or still fading out.
     combo: Option<OpenCombo>,
@@ -539,11 +543,10 @@ pub struct ControlState {
     pub dialog: Option<OpenDialog>,
     /// The same as `menu_return_focus`, for a modal dialog.
     pub dialog_return_focus: Option<FocusHandle>,
-    /// The dialog whose buttons Tab stays among while it is up, and how many
-    /// it has; the handles themselves are in `focus_handles` under
-    /// [`ControlState::dialog_button_focus`]. Set every frame the dialog
-    /// renders and cleared when it does not. See
-    /// [`crate::keyboard::move_focus`].
+    /// Which dialog is keeping Tab inside its panel. The button indices are
+    /// what [`ControlState::trap_next`] walks; [`crate::keyboard::move_focus`]
+    /// uses only the id and follows the real tab order, fields included.
+    /// Set every frame the dialog renders and cleared when it does not.
     dialog_trap: RefCell<Option<(ComboId, Vec<usize>)>>,
 
     /// The open command palette, if any.
@@ -585,6 +588,7 @@ impl ControlState {
             measured: TagMap::default(),
             focus_handles: RefCell::default(),
             scroll_handles: RefCell::default(),
+            command_rows: RefCell::default(),
             combo: None,
             combo_dismissed: None,
             menu: None,
@@ -1012,16 +1016,13 @@ impl ControlState {
             *chosen = false;
             ListChange::Reset
         } else if *chosen && *item != 0 && ids.get(*highlight).map(tag) != Some(*item) {
-            match ids.iter().position(|id| tag(id) == *item) {
-                Some(index) => {
-                    *highlight = index;
-                    ListChange::Moved
-                }
-                None => {
-                    *highlight = 0;
-                    *chosen = false;
-                    ListChange::Reset
-                }
+            if let Some(index) = ids.iter().position(|id| tag(id) == *item) {
+                *highlight = index;
+                ListChange::Moved
+            } else {
+                *highlight = 0;
+                *chosen = false;
+                ListChange::Reset
             }
         } else {
             ListChange::Same
@@ -1803,11 +1804,23 @@ impl ControlState {
     /// of, and how many buttons it has. Called by
     /// [`crate::containers::dialog`] each frame.
     pub fn set_dialog_trap(&self, trap: Option<(ComboId, usize)>) {
-        *self.dialog_trap.borrow_mut() = trap.map(|(id, count)| (id, (0..count).collect()));
+        match trap {
+            Some((id, count)) => self.set_dialog_buttons(id, 0..count),
+            None => *self.dialog_trap.borrow_mut() = None,
+        }
     }
 
-    pub(crate) fn set_dialog_buttons(&self, id: ComboId, indices: Vec<usize>) {
-        *self.dialog_trap.borrow_mut() = Some((id, indices));
+    /// Records the enabled buttons. The stored list keeps its allocation
+    /// across frames; only a different dialog replaces it.
+    pub(crate) fn set_dialog_buttons(&self, id: ComboId, indices: impl IntoIterator<Item = usize>) {
+        let mut trap = self.dialog_trap.borrow_mut();
+        match trap.as_mut() {
+            Some((active, existing)) if *active == id => {
+                existing.clear();
+                existing.extend(indices);
+            }
+            _ => *trap = Some((id, indices.into_iter().collect())),
+        }
     }
 
     pub(crate) fn clear_dialog_trap(&self, id: ComboId) {

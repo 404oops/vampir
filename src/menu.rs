@@ -22,20 +22,19 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, ElementId, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Rgba, SharedString, Window, anchored, canvas, deferred, div,
-    point, prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Rgba, SharedString, Window, anchored, canvas, deferred, div, point, prelude::*,
+    px,
 };
 
 use crate::controls::WidgetContext;
 use crate::keyboard::{self, Dismiss, Key, Orientation};
 use crate::lighting;
 use crate::palette::Palette;
-use crate::state::{ComboId, ControlHost, ControlState, MenuBranch};
+use crate::state::{ComboId, ControlHost, ControlState, MenuBranch, Tag};
 
-/// Metrics chosen so a menu of ordinary items lines up with the pop-up list
-/// a [`crate::controls::combo`] drops, which is the same thing seen from a
-/// different angle.
+/// Chip height, not the combo row's 28. A menu is a stack of choices and
+/// stays denser than the control it was opened from.
 const ITEM_HEIGHT: f32 = 26.0;
 const HEADER_HEIGHT: f32 = 22.0;
 /// The space either side of a separator's hairline.
@@ -461,7 +460,6 @@ fn fit_to_window(height: f32, window: Option<f32>) -> f32 {
 /// answers with whatever the menu was summoned on — which is the only
 /// moment that answer is any use. A callback that opens a menu of its own
 /// keeps it; only the opening that was clicked is closed.
-#[allow(clippy::too_many_arguments)]
 pub fn context_menu<V: ControlHost, I: Clone + 'static>(
     id: ComboId,
     items: &[MenuItem<I>],
@@ -520,9 +518,9 @@ pub fn context_menu<V: ControlHost, I: Clone + 'static>(
     // margin clear of the edge, rather than cut off. `anchored` measures
     // the real panel to decide, so a long label is accounted for; this only
     // has to say which corner sits at the pointer.
-    let at = under
-        .map(|under| under.bottom_left() + point(px(0.0), px(4.0)))
-        .unwrap_or(anchor);
+    let at = under.map_or(anchor, |under| {
+        under.bottom_left() + point(px(0.0), px(4.0))
+    });
 
     // The panel fades in over the same reveal a pop-up list uses, so the
     // two kinds of thing that drop out of a click arrive the same way.
@@ -605,7 +603,7 @@ pub fn context_menu<V: ControlHost, I: Clone + 'static>(
     }
 
     let panel = div()
-        .id(ElementId::Name(format!("{id}-menu").into()))
+        .id(Tag::new((id, "menu")).element_id())
         .opacity(reveal)
         .mt(px(-4.0 * (1.0 - reveal)))
         .h(px(height))
@@ -737,7 +735,13 @@ pub fn context_menu<V: ControlHost, I: Clone + 'static>(
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|_this, _event: &MouseDownEvent, _window, _cx| {}),
+            cx.listener(|_this, _event: &MouseDownEvent, _window, cx| cx.stop_propagation()),
+        )
+        // An embedded field's chrome must not refocus on a menu press:
+        // activation happens on release, after the row has been chosen.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _: &MouseDownEvent, _window, cx| cx.stop_propagation()),
         )
         .child(
             // The slide moves the rows further than the padding is wide, so
@@ -751,7 +755,7 @@ pub fn context_menu<V: ControlHost, I: Clone + 'static>(
                 .overflow_hidden()
                 .child(
                     div()
-                        .id(ElementId::Name(format!("{id}-menu-rows").into()))
+                        .id(Tag::new((id, "menu-rows")).element_id())
                         .relative()
                         .left(px(level_offset))
                         .opacity(level_reveal)
@@ -865,10 +869,7 @@ fn sizing_row<I>(item: &MenuItem<I>, icons: bool) -> Option<gpui::AnyElement> {
         .items_center()
         .gap(px(8.0))
         .pr(px(8.0))
-        .whitespace_nowrap()
-        .when(icons && !matches!(item, MenuItem::Header(_)), |row| {
-            row.child(div().w(px(ICON_SLOT)).flex_none())
-        });
+        .whitespace_nowrap();
     Some(match item {
         MenuItem::Separator => return None,
         MenuItem::Header(label) => row
@@ -998,7 +999,7 @@ fn render_back<V: ControlHost>(
     cx: &mut Context<V>,
 ) -> gpui::AnyElement {
     div()
-        .id(ElementId::Name(format!("{menu_id}-menu-back").into()))
+        .id(Tag::new((menu_id, "menu-back")).element_id())
         .h(px(ITEM_HEIGHT))
         .flex_none()
         .w_full()
@@ -1112,10 +1113,7 @@ fn render_item<V: ControlHost, I: Clone + 'static>(
             let identity = submenu_identity(label, items);
             let (label_color, chevron_color) = menu_row_labels(palette, false, lit);
             div()
-                .id(ElementId::NamedInteger(
-                    format!("{menu_id}-submenu").into(),
-                    index as u64,
-                ))
+                .id(Tag::new((menu_id, "submenu", index)).element_id())
                 .h(px(ITEM_HEIGHT))
                 .flex_none()
                 .w_full()
@@ -1166,10 +1164,7 @@ fn render_item<V: ControlHost, I: Clone + 'static>(
             let tick: gpui::Hsla = crate::color::to_hsla(label_color);
             let (enabled, checked, danger) = (action.enabled, action.checked, action.danger);
             div()
-                .id(ElementId::NamedInteger(
-                    format!("{menu_id}-item").into(),
-                    index as u64,
-                ))
+                .id(Tag::new((menu_id, "item", index)).element_id())
                 .h(px(ITEM_HEIGHT))
                 .flex_none()
                 .w_full()
@@ -1256,7 +1251,7 @@ pub fn menu_button<V: ControlHost>(
     let weak = cx.entity().downgrade();
 
     div()
-        .id(ElementId::Name(format!("{id}-menu-button").into()))
+        .id(Tag::new((id, "menu-button")).element_id())
         .relative()
         .h(px(crate::controls::CONTROL_HEIGHT))
         .flex_none()
@@ -1331,7 +1326,7 @@ pub fn menu_button<V: ControlHost>(
         .when(enabled, |el| {
             el.child(
                 keyboard::ring(
-                    ElementId::Name(format!("{id}-menu-button-focus").into()),
+                    Tag::new((id, "menu-button-focus")).element_id(),
                     crate::controls::CONTROL_RADIUS,
                     palette,
                 )

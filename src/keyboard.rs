@@ -109,12 +109,13 @@ fn dress<E: InteractiveElement + Styled>(el: E, radius: f32, palette: Palette) -
 /// that wants to look at it or leave some out.
 pub fn standard_bindings() -> Vec<KeyBinding> {
     const TEXT: Option<&str> = Some("TextInput");
+    const EDITING: Option<&str> = Some("TextInput || TextInputEditMenu");
     let mut bindings = vec![
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("backspace", text::Backspace, TEXT),
-        KeyBinding::new("delete", text::Delete, TEXT),
+        KeyBinding::new("delete", text::Delete, EDITING),
         KeyBinding::new("left", text::Left, TEXT),
         KeyBinding::new("right", text::Right, TEXT),
         KeyBinding::new("up", text::Up, TEXT),
@@ -128,15 +129,16 @@ pub fn standard_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-home", text::SelectToHome, TEXT),
         KeyBinding::new("shift-end", text::SelectToEnd, TEXT),
         KeyBinding::new("enter", text::Enter, TEXT),
-        KeyBinding::new("secondary-a", text::SelectAll, TEXT),
-        KeyBinding::new("secondary-c", text::Copy, TEXT),
-        KeyBinding::new("secondary-v", text::Paste, TEXT),
-        KeyBinding::new("secondary-x", text::Cut, TEXT),
-        KeyBinding::new("secondary-z", text::Undo, TEXT),
-        KeyBinding::new("secondary-shift-z", text::Redo, TEXT),
+        KeyBinding::new("secondary-a", text::SelectAll, EDITING),
+        KeyBinding::new("secondary-c", text::Copy, EDITING),
+        KeyBinding::new("secondary-v", text::Paste, EDITING),
+        KeyBinding::new("secondary-x", text::Cut, EDITING),
+        KeyBinding::new("secondary-z", text::Undo, EDITING),
+        KeyBinding::new("secondary-shift-z", text::Redo, EDITING),
     ];
     if cfg!(target_os = "macos") {
         bindings.extend([
+            KeyBinding::new("ctrl-cmd-space", text::ShowCharacterPalette, EDITING),
             KeyBinding::new("alt-backspace", text::DeleteWordLeft, TEXT),
             KeyBinding::new("cmd-backspace", text::DeleteToLineStart, TEXT),
             KeyBinding::new("alt-left", text::WordLeft, TEXT),
@@ -159,6 +161,18 @@ pub fn standard_bindings() -> Vec<KeyBinding> {
             KeyBinding::new("ctrl-shift-right", text::SelectWordRight, TEXT),
             KeyBinding::new("ctrl-home", text::DocumentStart, TEXT),
             KeyBinding::new("ctrl-end", text::DocumentEnd, TEXT),
+        ]);
+    }
+    if cfg!(target_os = "windows") {
+        bindings.push(KeyBinding::new("ctrl-y", text::Redo, EDITING));
+    }
+    if !cfg!(target_os = "macos") {
+        bindings.extend([
+            KeyBinding::new("shift-f10", text::ShowEditMenu, TEXT),
+            KeyBinding::new("menu", text::ShowEditMenu, TEXT),
+            KeyBinding::new("ctrl-insert", text::Copy, EDITING),
+            KeyBinding::new("shift-insert", text::Paste, EDITING),
+            KeyBinding::new("shift-delete", text::Cut, EDITING),
         ]);
     }
     bindings
@@ -468,7 +482,9 @@ pub fn nudge_stepped(key: Key, orientation: Orientation, value: f32, stops: u32)
 
 #[cfg(test)]
 mod tests {
+    use super::{Dismiss, bind_keys, root};
     use super::{Key, KeyBinding, Orientation, nudge, nudge_stepped, standard_bindings, step};
+    use gpui::{Context, Entity, Render, TestApp, Window, div, prelude::*};
 
     #[test]
     fn a_group_wraps_at_both_ends() {
@@ -613,5 +629,201 @@ mod tests {
             .map(keys)
             .collect();
         assert_eq!(unscoped, ["tab", "shift-tab", "escape"]);
+    }
+
+    // ---- The default keymap and its takeover routes, exercised on a live window ----
+
+    use crate::controls::{ButtonVariant, button, password_field, text_field};
+    use crate::text_input::{InputStyle, TextInput};
+    use crate::{ControlHost, ControlState};
+
+    gpui::actions!(keyboard_tests, [HostEscape, HostPalette, InsertLink]);
+
+    struct Host {
+        controls: ControlState,
+        name: Entity<TextInput>,
+        password: Entity<TextInput>,
+        escape_fired: bool,
+        toolkit_dismiss: bool,
+        palette_fired: bool,
+        insert_fired: bool,
+        save_fired: bool,
+    }
+
+    impl Host {
+        fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+            let controls = ControlState::new();
+            let palette = controls.palette();
+            Self {
+                controls,
+                name: cx.new(|cx| {
+                    TextInput::new(cx, "Name", false, InputStyle::from_palette(palette, 13.0))
+                }),
+                password: cx.new(|cx| {
+                    TextInput::new(
+                        cx,
+                        "Password",
+                        false,
+                        InputStyle::from_palette(palette, 13.0),
+                    )
+                }),
+                escape_fired: false,
+                toolkit_dismiss: false,
+                palette_fired: false,
+                insert_fired: false,
+                save_fired: false,
+            }
+        }
+    }
+
+    impl ControlHost for Host {
+        fn control_state(&self) -> &ControlState {
+            &self.controls
+        }
+        fn control_state_mut(&mut self) -> &mut ControlState {
+            &mut self.controls
+        }
+    }
+
+    impl Render for Host {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = self.controls.palette();
+            root(div().id("root"), self, cx)
+                .on_action(cx.listener(|this, _: &HostEscape, _, _| {
+                    this.escape_fired = true;
+                }))
+                .on_action(cx.listener(|this, _: &Dismiss, _, _| {
+                    this.toolkit_dismiss = true;
+                }))
+                .on_action(cx.listener(|this, _: &HostPalette, _, _| {
+                    this.palette_fired = true;
+                }))
+                .on_action(cx.listener(|this, _: &InsertLink, _, _| {
+                    this.insert_fired = true;
+                }))
+                .child(text_field(&self.name, palette, window, cx))
+                .child(password_field(&self.password, palette, window, cx))
+                .child(button(
+                    "save",
+                    "Save",
+                    ButtonVariant::Primary,
+                    true,
+                    palette,
+                    cx,
+                    |this, _, _| this.save_fired = true,
+                ))
+        }
+    }
+
+    #[test]
+    fn the_defaults_make_every_control_a_tab_stop_including_the_password_eye() {
+        let mut app = TestApp::new();
+        app.update(bind_keys);
+        let mut window = app.open_window(Host::new);
+        window.draw();
+        window.update(|this, window, cx| this.controls.focus_root(window, cx));
+        let name = window.read(|this, cx| this.name.read(cx).focus_handle.clone());
+        let password = window.read(|this, cx| this.password.read(cx).focus_handle.clone());
+        // From no focus, Tab reaches the first field, then the password field.
+        for expected in [&name, &password] {
+            for _ in 0..4 {
+                window.simulate_keystroke("tab");
+                let focused = window.update(|_, window, cx| window.focused(cx));
+                if focused.as_ref() == Some(expected) {
+                    break;
+                }
+            }
+            let focused = window.update(|_, window, cx| window.focused(cx));
+            assert_eq!(focused.as_ref(), Some(expected), "tab stop not reached");
+        }
+        // The next stop is the eye: Enter there reveals the password rather
+        // than submitting it, and hands the keyboard back to the field.
+        for _ in 0..3 {
+            window.simulate_keystroke("tab");
+            let focused = window.update(|_, window, cx| window.focused(cx));
+            if focused.as_ref() != Some(&password) {
+                break;
+            }
+        }
+        let focused = window.update(|_, window, cx| window.focused(cx));
+        assert!(focused.is_some() && focused.as_ref() != Some(&password));
+        assert!(window.read(|this, cx| this.password.read(cx).is_masked()));
+        window.simulate_keystroke("enter");
+        assert!(!window.read(|this, cx| this.password.read(cx).is_masked()));
+        let focused = window.update(|_, window, cx| window.focused(cx));
+        assert_eq!(focused.as_ref(), Some(&password));
+        // One more stop is the Save button: Enter runs its callback.
+        window.simulate_keystroke("tab");
+        window.simulate_keystroke("tab");
+        window.simulate_keystroke("enter");
+        assert!(window.read(|this, _| this.save_fired));
+    }
+
+    #[test]
+    fn escape_is_dismiss_by_default_and_a_later_binding_wins() {
+        let mut app = TestApp::new();
+        app.update(bind_keys);
+        let mut window = app.open_window(Host::new);
+        window.draw();
+        window.update(|this, window, cx| this.controls.focus_root(window, cx));
+        window.simulate_keystroke("escape");
+        assert!(window.read(|this, _| this.toolkit_dismiss));
+        // The documented takeover: bind after `bind_keys` and the host's
+        // action, not the toolkit's Dismiss, is what fires.
+        window.update(|this, _, _| {
+            this.toolkit_dismiss = false;
+            this.escape_fired = false;
+        });
+        app.update(|cx| cx.bind_keys([KeyBinding::new("escape", HostEscape, None)]));
+        window.simulate_keystroke("escape");
+        assert!(window.read(|this, _| this.escape_fired));
+        assert!(!window.read(|this, _| this.toolkit_dismiss));
+    }
+
+    #[test]
+    fn a_binding_in_a_narrower_context_wins_only_while_that_context_is_focused() {
+        let mut app = TestApp::new();
+        app.update(bind_keys);
+        app.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("secondary-k", HostPalette, None),
+                KeyBinding::new("secondary-k", InsertLink, Some("TextInput")),
+            ]);
+        });
+        let mut window = app.open_window(Host::new);
+        window.draw();
+        window.update(|this, window, cx| this.controls.focus_root(window, cx));
+        window.update(|this, window, cx| {
+            let handle = this.name.read(cx).focus_handle.clone();
+            window.focus(&handle, cx);
+        });
+        window.simulate_keystroke("secondary-k");
+        assert!(window.read(|this, _| this.insert_fired));
+        assert!(!window.read(|this, _| this.palette_fired));
+        window.update(|this, window, cx| this.controls.focus_root(window, cx));
+        window.simulate_keystroke("secondary-k");
+        assert!(window.read(|this, _| this.palette_fired));
+    }
+
+    #[test]
+    fn filtering_standard_bindings_by_action_name_takes_a_default_out() {
+        let mut app = TestApp::new();
+        app.update(|cx| {
+            let bindings = standard_bindings()
+                .into_iter()
+                .filter(|binding| binding.action().name() != "vampir::Dismiss")
+                .collect::<Vec<_>>();
+            cx.bind_keys(bindings);
+        });
+        let mut window = app.open_window(Host::new);
+        window.draw();
+        window.update(|this, window, cx| this.controls.focus_root(window, cx));
+        window.simulate_keystroke("escape");
+        assert!(!window.read(|this, _| this.toolkit_dismiss));
+        // The rest of the default keymap is untouched: Tab still walks.
+        window.simulate_keystroke("tab");
+        let name = window.read(|this, cx| this.name.read(cx).focus_handle.clone());
+        let focused = window.update(|_, window, cx| window.focused(cx));
+        assert_eq!(focused.as_ref(), Some(&name));
     }
 }

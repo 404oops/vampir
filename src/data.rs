@@ -9,8 +9,8 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, PathBuilder, SharedString, Window, canvas, div, point, prelude::*, px,
+    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    PathBuilder, SharedString, Window, canvas, div, point, prelude::*, px,
 };
 
 use crate::controls::WidgetContext;
@@ -81,8 +81,28 @@ impl TreeRow {
 /// `row` makes the [`TreeRow`] for one node at a depth; its `expanded` is
 /// what decides whether `children` is walked.
 ///
-/// ```ignore
-/// let rows = flatten_tree(&self.files, &|node, depth| node.row(depth), &|node| &node.children);
+/// ```
+/// use vampir::{TreeRow, flatten_tree};
+///
+/// struct Node { id: &'static str, open: bool, children: Vec<Node> }
+/// let tree = [Node {
+///     id: "src",
+///     open: true,
+///     children: vec![Node { id: "lib.rs", open: false, children: vec![] }],
+/// }];
+/// let rows = flatten_tree(
+///     &tree,
+///     &|node, depth| {
+///         if node.children.is_empty() {
+///             TreeRow::leaf(node.id, node.id, depth)
+///         } else {
+///             TreeRow::branch(node.id, node.id, depth, node.open)
+///         }
+///     },
+///     &|node| &node.children,
+/// );
+/// assert_eq!(rows.len(), 2);
+/// assert_eq!(rows[1].depth, 1);
 /// ```
 pub fn flatten_tree<N>(
     roots: &[N],
@@ -112,8 +132,8 @@ pub fn flatten_tree<N>(
 
 /// How far each level of nesting is indented.
 pub const TREE_INDENT: f32 = 14.0;
-/// Row height, matching a pop-up list's so a tree and a menu beside each
-/// other line up.
+/// Shorter than a menu row (26) or a combo row (28). A tree is content, and
+/// a deep one stays scannable at this pitch.
 pub const TREE_ROW_HEIGHT: f32 = 24.0;
 
 /// What a key press does to a tree.
@@ -175,7 +195,6 @@ pub fn tree_step(rows: &[TreeRow], index: usize, key: Key) -> Option<TreeMove> {
 /// The chevron and the row are separate hit targets: clicking the chevron
 /// expands, clicking the row selects. A host that wants clicking anywhere to
 /// expand can simply do that in `on_select`.
-#[allow(clippy::too_many_arguments)]
 pub fn tree_row<V: ControlHost>(
     id: &'static str,
     rows: &[TreeRow],
@@ -275,10 +294,7 @@ pub fn tree_row<V: ControlHost>(
     });
 
     div()
-        .id(ElementId::NamedInteger(
-            format!("{id}-row").into(),
-            index as u64,
-        ))
+        .id(Tag::new((id, "row", index)).element_id())
         .h(px(TREE_ROW_HEIGHT))
         .w_full()
         .flex_none()
@@ -342,10 +358,7 @@ pub fn tree_row<V: ControlHost>(
             // the press lands on the row instead and selects it, which looks
             // like the toggle being broken rather than like a near miss.
             div()
-                .id(ElementId::NamedInteger(
-                    format!("{id}-chevron").into(),
-                    index as u64,
-                ))
+                .id(Tag::new((id, "chevron", index)).element_id())
                 .w(px(12.0))
                 .h_full()
                 .flex_none()
@@ -580,7 +593,6 @@ pub fn table_row(
 /// Clicking a sortable column reports it and the direction it should take:
 /// the same column flips, a different one starts ascending, which is what
 /// every table does and what nobody has to be told.
-#[allow(clippy::too_many_arguments)]
 pub fn table_header<V: ControlHost>(
     id: &'static str,
     columns: &[Column],
@@ -597,7 +609,7 @@ pub fn table_header<V: ControlHost>(
         let on_sort = on_sort.clone();
         let column_id = column.id.clone();
         let active = sorted_by.filter(|(sorted, _)| *sorted == column.id.as_ref());
-        let sort_ring = ElementId::NamedInteger(format!("{id}-column-ring").into(), index as u64);
+        let sort_ring = Tag::new((id, "column-ring", index)).element_id();
         let next = match active {
             Some((_, direction)) => direction.flipped(),
             None => SortDirection::Ascending,
@@ -606,10 +618,7 @@ pub fn table_header<V: ControlHost>(
         let arrow: gpui::Hsla = crate::color::to_hsla(palette.text_primary);
         cells.push(
             lay_out_cell(
-                div().id(ElementId::NamedInteger(
-                    format!("{id}-column").into(),
-                    index as u64,
-                )),
+                div().id(Tag::new((id, "column", index)).element_id()),
                 CellLayout::of(column),
             )
             .gap(px(4.0))

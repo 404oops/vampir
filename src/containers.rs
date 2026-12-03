@@ -159,7 +159,6 @@ const TAB_INSET: f32 = WELL_BORDER + TAB_PAD;
 /// [`ControlHost::tabs_reordered`] once the host ends the drag with
 /// [`crate::state::end_drags`]. A press that never moves stays a plain
 /// selection, so reordering costs nothing in ordinary use.
-#[allow(clippy::too_many_arguments)]
 pub fn tab_bar<V: ControlHost>(
     id: ComboId,
     tabs: &[Tab],
@@ -181,7 +180,6 @@ pub fn tab_bar<V: ControlHost>(
 
 /// The tab bar with a space policy. Keep the selected index and any reorder
 /// in the host exactly as for [`tab_bar`].
-#[allow(clippy::too_many_arguments)]
 pub fn tab_bar_layout<V: ControlHost>(
     id: ComboId,
     tabs: &[Tab],
@@ -353,7 +351,7 @@ pub fn tab_bar_layout<V: ControlHost>(
         // whichever tab landed there — every tab setting off from where some
         // other tab was.
         let key = |what: &'static str| Tag::new((id, what, &tab.id));
-        let element = |what: &str| ElementId::Name(format!("{id}-{what}-{}", tab.id).into());
+        let element = |what: &'static str| Tag::new((id, what, &tab.id)).element_id();
         // The label crosses over as the pill arrives under it.
         let on = state.blend(key("tab-on"), active, SWITCH_SLIDE);
         // Laid out in its slot, drawn on its way there — or, for the tab in
@@ -368,7 +366,7 @@ pub fn tab_bar_layout<V: ControlHost>(
             (None, _) => 0.0,
         };
         if held && let Some(places) = places.as_ref() {
-            let float = tab_face(tab, active, palette, layout)
+            let float = tab_face(tab, active, &palette, layout)
                 .absolute()
                 .when(vertical, |el| {
                     el.top(px(TAB_PAD + places[slot] + offset))
@@ -486,18 +484,14 @@ pub fn tab_bar_layout<V: ControlHost>(
                         };
                         // Where in the tab the hand took hold, so it rides
                         // there rather than jumping to sit by its edge.
-                        let grab = this
-                            .control_state()
-                            .slot(id, slot)
-                            .map(|bounds| {
-                                pointer
-                                    - if vertical {
-                                        f32::from(bounds.top())
-                                    } else {
-                                        f32::from(bounds.left())
-                                    }
-                            })
-                            .unwrap_or(0.0);
+                        let grab = this.control_state().slot(id, slot).map_or(0.0, |bounds| {
+                            pointer
+                                - if vertical {
+                                    f32::from(bounds.top())
+                                } else {
+                                    f32::from(bounds.left())
+                                }
+                        });
                         this.control_state_mut().begin_tab_drag(TabDrag {
                             bar: id,
                             axis: track_axis(vertical),
@@ -541,7 +535,7 @@ pub fn tab_bar_layout<V: ControlHost>(
                         })
                         .child(tab.label.clone()),
                 )
-                .children(tab_badge(tab, palette))
+                .children(tab_badge(tab, &palette))
                 .when(tab.closable, move |el| {
                     let on_close = on_close.clone();
                     el.child(
@@ -750,7 +744,7 @@ pub fn tab_bar_layout<V: ControlHost>(
 
 /// A tab's face without its behaviour: what both the tab in the bar and the
 /// floating copy of a tab being dragged look like.
-fn tab_face(tab: &Tab, active: bool, palette: Palette, layout: TabBarLayout) -> Div {
+fn tab_face(tab: &Tab, active: bool, palette: &Palette, layout: TabBarLayout) -> Div {
     div()
         .h(px(TAB_HEIGHT))
         .flex_none()
@@ -789,7 +783,7 @@ fn tab_face(tab: &Tab, active: bool, palette: Palette, layout: TabBarLayout) -> 
         })
 }
 
-fn tab_badge(tab: &Tab, palette: Palette) -> Option<Div> {
+fn tab_badge(tab: &Tab, palette: &Palette) -> Option<Div> {
     tab.badge.clone().map(|badge| {
         div()
             .flex_none()
@@ -986,7 +980,7 @@ pub fn split_handle<V: ControlHost>(
         // keyboard user cannot move at all, and the panes either side of
         // it are content they may need to see.
         .child(
-            keyboard::ring(ElementId::Name(format!("{id}-ring").into()), 2.0, palette).on_key_down(
+            keyboard::ring(Tag::new((id, "ring")).element_id(), 2.0, palette).on_key_down(
                 cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
                     let Some(key) = keyboard::key(event) else {
                         return;
@@ -1036,7 +1030,6 @@ pub fn split_area<V: ControlHost>(id: ComboId, cx: &mut Context<V>) -> impl Into
 /// The host owns `expanded`, because whether a section is open usually
 /// outlives the view and belongs with the rest of its settings. The turn of
 /// the chevron is animated from [`ControlState`].
-#[allow(clippy::too_many_arguments)]
 pub fn collapsible<V: ControlHost>(
     id: &'static str,
     title: &str,
@@ -1066,14 +1059,14 @@ pub fn collapsible<V: ControlHost>(
     let chevron: gpui::Hsla = crate::color::to_hsla(palette.text_secondary);
     let on_toggle = Rc::new(on_toggle);
     let on_toggle_key = on_toggle.clone();
-    let header_ring = ElementId::Name(format!("{id}-header-ring").into());
+    let header_ring = Tag::new((id, "header-ring")).element_id();
 
     div()
         .flex()
         .flex_col()
         .child(
             div()
-                .id(ElementId::Name(format!("{id}-header").into()))
+                .id(Tag::new((id, "header")).element_id())
                 .relative()
                 .h(px(28.0))
                 .flex()
@@ -1172,14 +1165,16 @@ pub fn collapsible<V: ControlHost>(
 
 // ---- Modal dialog -----------------------------------------------------------
 
+/// Click handler carried by a [`DialogButton`].
+pub type DialogAction<V> = Box<dyn Fn(&mut V, &mut Window, &mut Context<V>) + 'static>;
+
 /// One button in a dialog's footer.
 pub struct DialogButton<V> {
     pub id: ElementId,
     pub label: SharedString,
     pub variant: ButtonVariant,
     pub enabled: bool,
-    #[allow(clippy::type_complexity)]
-    pub on_click: Box<dyn Fn(&mut V, &mut Window, &mut Context<V>) + 'static>,
+    pub on_click: DialogAction<V>,
 }
 
 impl<V: ControlHost> DialogButton<V> {
@@ -1216,7 +1211,6 @@ impl<V: ControlHost> DialogButton<V> {
 /// own keeps that one.
 ///
 /// Buttons go last-is-rightmost, so the confirming one belongs at the end.
-#[allow(clippy::too_many_arguments)]
 pub fn dialog<V: ControlHost>(
     id: ComboId,
     title: &str,
@@ -1263,8 +1257,7 @@ pub fn dialog<V: ControlHost>(
             buttons
                 .iter()
                 .enumerate()
-                .filter_map(|(index, spec)| spec.enabled.then_some(index))
-                .collect(),
+                .filter_map(|(index, spec)| spec.enabled.then_some(index)),
         );
     }
 
@@ -1304,7 +1297,7 @@ pub fn dialog<V: ControlHost>(
     Some(
         deferred(
             div()
-                .id(ElementId::Name(format!("{id}-scrim").into()))
+                .id(Tag::new((id, "scrim")).element_id())
                 .absolute()
                 .inset_0()
                 .flex()
@@ -1329,7 +1322,7 @@ pub fn dialog<V: ControlHost>(
                 )
                 .child(
                     div()
-                        .id(ElementId::Name(format!("{id}-panel").into()))
+                        .id(Tag::new((id, "panel")).element_id())
                         .track_focus(&panel_focus)
                         .w(px(width))
                         .max_h(gpui::relative(0.86))
@@ -1562,7 +1555,6 @@ pub fn arriving(
 /// scroll_area("page", &self.scroll, ScrollAxis::Vertical, WidgetContext::new(palette, self, cx), window, body)
 ///     .flex_1()
 /// ```
-#[allow(clippy::too_many_arguments)]
 pub fn scroll_area<V: ControlHost>(
     id: &'static str,
     handle: &ScrollHandle,
@@ -1610,14 +1602,14 @@ pub fn scroll_area<V: ControlHost>(
 /// Moves `items[from]` to `to`, and moves `selected` with the item it was
 /// on: what a host does with [`ControlHost::tabs_reordered`].
 ///
-/// ```ignore
-/// fn tabs_reordered(&mut self, bar: ComboId, from: usize, to: usize, cx: &mut Context<Self>) {
-///     match bar {
-///         "documents" => reorder(&mut self.documents, &mut self.current, from, to),
-///         _ => return,
-///     }
-///     cx.notify();
-/// }
+/// ```
+/// use vampir::reorder;
+///
+/// let mut documents = vec!["a", "b", "c"];
+/// let mut current = 0;
+/// reorder(&mut documents, &mut current, 0, 2);
+/// assert_eq!(documents, vec!["b", "c", "a"]);
+/// assert_eq!(current, 2);
 /// ```
 pub fn reorder<T>(items: &mut Vec<T>, selected: &mut usize, from: usize, to: usize) {
     if from >= items.len() || to >= items.len() {

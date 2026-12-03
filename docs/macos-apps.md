@@ -2,7 +2,7 @@
 
 These details belong to GPUI and AppKit rather than Vampir, but most hosts will encounter them. The gallery demonstrates the complete setup: a menu bar, keyboard shortcuts and a proper application bundle.
 
-There are three separate pieces to configure, each with its own failure mode.
+There are three separate pieces to configure, each with its own failure mode. All of the startup calls below go inside `vampir::run(application(), |cx| ..)` rather than `Application::run`: with gpui-ce 0.3.0 from crates.io, calling `set_menus` or `open_window` straight from `Application::run` on macOS hangs the app before its first window. See [Hosting › Start the application](hosting.md#start-the-application).
 
 ## 1. Add a menu bar
 

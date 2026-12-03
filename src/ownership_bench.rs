@@ -21,21 +21,26 @@ fn allocated(size: usize) {
         }
     });
 }
-// Delegates memory management unchanged; only records this thread's allocation requests.
+// SAFETY: delegates all allocation invariants directly to `std::alloc::System`
+// and only updates a thread-local counter before forwarding.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         allocated(layout.size());
+        // SAFETY: caller upholds `GlobalAlloc::alloc` layout requirements.
         unsafe { System.alloc(layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         allocated(layout.size());
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed` layout requirements.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: caller upholds `GlobalAlloc::dealloc` pointer and layout requirements.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         allocated(size);
+        // SAFETY: caller upholds `GlobalAlloc::realloc` pointer, layout and size requirements.
         unsafe { System.realloc(ptr, layout, size) }
     }
 }
@@ -212,29 +217,30 @@ pub(crate) fn baseline_fuzzy_filter(query: &str, commands: &[Command]) -> Vec<Co
 }
 
 #[test]
-fn optimized_search_preserves_scores_and_order() {
+fn the_baseline_accepts_what_the_live_scorer_accepts_for_one_ascii_word() {
+    // The live scorer ranks differently (contiguous runs, per-word order,
+    // full Unicode folding), so scores and order are not comparable. For a
+    // single ASCII word both are a case-insensitive subsequence test, so the
+    // benchmark's before and after do the same filtering work.
     let commands = [
         Command::new("open", "Open File"),
         Command::new("grouped", "Settings").group("Workspace"),
         Command::new("unicode", "İstanbul Σίσυφος café"),
         Command::new("tie", "Open File"),
+        Command::new("project", "Open project settings 7").group("Workspace"),
     ];
-    for query in ["", "  ", "opf", "ws", "zzzz", "İ", "Σ", "café", "o p"] {
-        for command in &commands {
-            assert_eq!(
-                crate::fuzzy_score(query, &command.label),
-                baseline_fuzzy_score(query, &command.label)
-            );
-        }
-        let ids = |results: Vec<Command>| {
-            results
-                .into_iter()
-                .map(|result| result.id)
-                .collect::<Vec<_>>()
-        };
+    let accepted = |results: Vec<Command>| {
+        let mut ids: Vec<_> = results.into_iter().map(|result| result.id).collect();
+        ids.sort();
+        ids
+    };
+    for query in [
+        "", "opf", "ws", "zzzz", "ops", "set", "caf", "stanbul", "wss7",
+    ] {
         assert_eq!(
-            ids(fuzzy_filter(query, &commands)),
-            ids(baseline_fuzzy_filter(query, &commands))
+            accepted(fuzzy_filter(query, &commands)),
+            accepted(baseline_fuzzy_filter(query, &commands)),
+            "query={query:?}"
         );
     }
 }

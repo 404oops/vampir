@@ -13,18 +13,24 @@
 //! Adapted from gpui's `input.rs` example, extended with multi-line
 //! wrapping, styled colors, highlight spans, and a change callback.
 
-use std::{ops::Range, rc::Rc};
+use std::{
+    ops::Range,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, SharedString,
-    Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, point, prelude::*, px,
-    relative, size,
+    Style, Task, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, point, prelude::*,
+    px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::palette::Palette;
+
+mod edit_menu;
 
 actions!(
     text_input,
@@ -56,6 +62,7 @@ actions!(
         Redo,
         Enter,
         ShowCharacterPalette,
+        ShowEditMenu,
         Paste,
         Cut,
         Copy,
@@ -202,6 +209,16 @@ pub struct TextInput {
     pub multi_line: bool,
     pub style: InputStyle,
     pub disabled: bool,
+    menu_palette: Palette,
+    edit_menu: Option<Entity<edit_menu::InputMenu>>,
+    password: bool,
+    // Set the first time `password_field` renders the input, so masking is
+    // armed once rather than forced back on after every reveal toggle.
+    password_initialized: bool,
+    /// `multi_line` from before masking, which forces a single line.
+    multi_line_unmasked: bool,
+    mask: Option<Rc<PasswordMask>>,
+    last_mask: Option<Rc<PasswordMask>>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -212,6 +229,16 @@ pub struct TextInput {
     is_selecting: bool,
     // Horizontal scroll keeping the caret visible in single-line fields.
     scroll_offset: Pixels,
+    // Caret blinking: the epoch resets on focus, movement and edits, so the
+    // caret is solid while someone is typing and breathes when they stop.
+    caret_epoch: Instant,
+    caret_marker: Option<(bool, u64, usize, usize, usize)>,
+    /// Set by each prepaint that shows the caret, taken by the blink task.
+    caret_painted: bool,
+    /// Counts content changes, so an edit that leaves the caret where it was
+    /// (a forward delete) still restarts the blink.
+    edits: u64,
+    blink_task: Option<Task<()>>,
     undo_stack: Vec<(SharedString, Range<usize>)>,
     redo_stack: Vec<(SharedString, Range<usize>)>,
     pub on_change: Option<ContentCallback>,
@@ -222,6 +249,41 @@ pub struct TextInput {
 }
 
 const UNDO_LIMIT: usize = 200;
+
+/// Half a blink period: the caret is on this long, then off this long.
+const CARET_BLINK: Duration = Duration::from_millis(500);
+/// The caret's nominal width in points, snapped to whole device pixels.
+const CARET_WIDTH: f32 = 1.5;
+
+/// Whether the caret is in the on half of its blink at `elapsed` since the
+/// last focus, move or edit. Millisecond arithmetic, so a field focused for
+/// years cannot overflow.
+fn caret_blink_on(elapsed: Duration) -> bool {
+    (elapsed.as_millis() / CARET_BLINK.as_millis()).is_multiple_of(2)
+}
+
+/// How long until the caret next flips, counted from its epoch rather than
+/// from the last wake, so the blink cannot drift into a doubled half.
+fn until_caret_flip(elapsed: Duration) -> Duration {
+    let half = CARET_BLINK.as_millis();
+    let into = elapsed.as_millis() % half;
+    // `into < half`, so this is at least a millisecond and fits in a u64.
+    Duration::from_millis((half - into) as u64)
+}
+
+/// Snaps a caret's left edge and width to whole device pixels. A 1.5pt quad
+/// at a fractional x antialiases into one pixel here and two there, which is
+/// what made the caret look thicker or thinner as the text length changed.
+fn snap_caret(left: f32, scale: f32) -> (f32, f32) {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let left = (left * scale).round() / scale;
+    let width = (CARET_WIDTH * scale).round().max(1.0) / scale;
+    (left, width)
+}
 
 impl TextInput {
     pub fn new(
@@ -241,6 +303,13 @@ impl TextInput {
             multi_line,
             style,
             disabled: false,
+            menu_palette: Palette::default(),
+            edit_menu: None,
+            password: false,
+            password_initialized: false,
+            multi_line_unmasked: false,
+            mask: None,
+            last_mask: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -250,6 +319,11 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             scroll_offset: px(0.0),
+            caret_epoch: Instant::now(),
+            caret_marker: None,
+            caret_painted: false,
+            edits: 0,
+            blink_task: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             on_change: None,
@@ -279,6 +353,7 @@ impl TextInput {
     /// did not come from a palette is left alone. Returns whether anything
     /// changed.
     pub fn restyle(&mut self, palette: Palette) -> bool {
+        self.menu_palette = palette;
         if !self.style.follows_palette {
             return false;
         }
@@ -290,8 +365,46 @@ impl TextInput {
         true
     }
 
+    /// Whether the input is currently rendering bullets rather than text.
+    pub(crate) fn is_masked(&self) -> bool {
+        self.password
+    }
+
+    /// Arms masking the first time `password_field` renders this input.
+    /// Later renders leave the flag alone, so the in-field reveal button and
+    /// a host calling [`Self::set_password`] keep their choice.
+    pub(crate) fn init_password(&mut self, cx: &mut Context<Self>) {
+        if !self.password_initialized {
+            self.set_password(true, cx);
+        }
+    }
+
+    /// Mask with one bullet per grapheme. Layout, selection and hit testing
+    /// all use the bullets; the stored text and submit value stay unchanged.
+    /// Password inputs are single-line and do not copy or cut to the clipboard.
+    pub fn set_password(&mut self, password: bool, cx: &mut Context<Self>) {
+        // A host's own choice before the first render stands.
+        self.password_initialized = true;
+        if self.password != password {
+            self.password = password;
+            if password {
+                self.multi_line_unmasked = std::mem::replace(&mut self.multi_line, false);
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+            } else {
+                self.multi_line = self.multi_line_unmasked;
+            }
+            self.shaped = None;
+            self.mask = None;
+            self.last_mask = None;
+            self.last_layout = None;
+            cx.notify();
+        }
+    }
+
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         self.content = SharedString::from(text);
+        self.edits = self.edits.wrapping_add(1);
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
@@ -338,6 +451,38 @@ impl TextInput {
             self.selection_reversed = false;
         }
         cx.notify();
+    }
+
+    pub(crate) fn handle_chrome_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(target_os = "macos") && event.modifiers.control {
+            self.open_edit_menu(event.position, window, cx);
+        } else {
+            self.handle_chrome_click(event.position, window, cx);
+        }
+    }
+
+    fn show_edit_menu(&mut self, _: &ShowEditMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self
+            .last_bounds
+            .map(|bounds| {
+                let caret = self
+                    .position_for_offset(self.cursor_offset())
+                    .unwrap_or_default();
+                point(
+                    (bounds.left() + caret.x - self.scroll_offset)
+                        .clamp(bounds.left(), bounds.right()),
+                    bounds.top() + caret.y + self.last_line_height,
+                )
+            })
+            .unwrap_or_default();
+        // The anchor is below the caret. Hit-testing it would move the
+        // selection onto that point, which is not where the keyboard was.
+        self.open_edit_menu_at(at, false, window, cx);
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
@@ -475,8 +620,7 @@ impl TextInput {
     fn line_start(&self, offset: usize) -> usize {
         self.content[..offset.min(self.content.len())]
             .rfind('\n')
-            .map(|idx| idx + 1)
-            .unwrap_or(0)
+            .map_or(0, |idx| idx + 1)
     }
 
     /// End of the hard line containing `offset`.
@@ -484,22 +628,28 @@ impl TextInput {
         let offset = offset.min(self.content.len());
         self.content[offset..]
             .find('\n')
-            .map(|idx| offset + idx)
-            .unwrap_or(self.content.len())
+            .map_or(self.content.len(), |idx| offset + idx)
     }
 
-    /// Start of the word before `offset` (alt-left semantics).
+    /// Start of the word before `offset` (alt-left semantics). A masked
+    /// field is one word, as the platform's secure fields are: stopping
+    /// between words would tell how long each one is.
     fn previous_word_boundary(&self, offset: usize) -> usize {
+        if self.password {
+            return 0;
+        }
         self.content
             .unicode_word_indices()
             .take_while(|(idx, _)| *idx < offset)
             .last()
-            .map(|(idx, _)| idx)
-            .unwrap_or(0)
+            .map_or(0, |(idx, _)| idx)
     }
 
     /// End of the word after `offset` (alt-right semantics).
     fn next_word_boundary(&self, offset: usize) -> usize {
+        if self.password {
+            return self.content.len();
+        }
         self.content
             .unicode_word_indices()
             .map(|(idx, word)| idx + word.len())
@@ -586,6 +736,11 @@ impl TextInput {
     }
 
     fn push_undo(&mut self) {
+        // A masked field keeps no history: every keystroke of a password
+        // would otherwise sit in memory until the field was dropped.
+        if self.password {
+            return;
+        }
         if self
             .undo_stack
             .last()
@@ -603,6 +758,7 @@ impl TextInput {
 
     fn restore(&mut self, content: SharedString, selection: Range<usize>, cx: &mut Context<Self>) {
         self.content = content;
+        self.edits = self.edits.wrapping_add(1);
         let len = self.content.len();
         let start = selection.start.min(len);
         let end = selection.end.min(len);
@@ -683,9 +839,13 @@ impl TextInput {
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cfg!(target_os = "macos") && event.modifiers.control {
+            self.open_edit_menu(event.position, window, cx);
+            return;
+        }
         if self.disabled {
             return;
         }
@@ -693,7 +853,11 @@ impl TextInput {
         let index = self.index_for_mouse_position(event.position);
         match event.click_count {
             2 => {
-                let range = word_range_at(&self.content, index);
+                let range = if self.password {
+                    0..self.content.len()
+                } else {
+                    word_range_at(&self.content, index)
+                };
                 self.move_to(range.start, cx);
                 self.select_to(range.end, cx);
             }
@@ -748,7 +912,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.password && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -756,7 +920,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disabled {
+        if self.disabled || self.password {
             return;
         }
         if !self.selected_range.is_empty() {
@@ -781,11 +945,63 @@ impl TextInput {
         }
     }
 
+    /// Caret upkeep for one frame: returns whether the caret shows. Any
+    /// focus change, caret move or edit restarts the epoch, so the caret is
+    /// solid while it is being used and blinks only once it rests. The wake
+    /// task runs only while the field is focused with an empty selection and
+    /// motion is allowed; it is cancelled the moment that stops being true.
+    ///
+    /// The task also ends by itself once a whole blink passes without the
+    /// field being painted: a field that leaves the tree while focused never
+    /// prepaints again to cancel it.
+    fn update_caret(&mut self, focused: bool, reduce_motion: bool, cx: &mut Context<Self>) -> bool {
+        let marker = (
+            focused,
+            self.edits,
+            self.cursor_offset(),
+            self.selected_range.start,
+            self.selected_range.end,
+        );
+        if self.caret_marker != Some(marker) {
+            self.caret_marker = Some(marker);
+            self.caret_epoch = Instant::now();
+        }
+        let blinking =
+            focused && !self.disabled && self.selected_range.is_empty() && !reduce_motion;
+        if !blinking {
+            self.blink_task = None;
+            return true;
+        }
+        self.caret_painted = true;
+        if self.blink_task.as_ref().is_none_or(Task::is_ready) {
+            let weak = cx.weak_entity();
+            self.blink_task = Some(App::spawn(cx, async move |cx| {
+                loop {
+                    let Ok(Some(delay)) = weak.update(cx, |input, _| {
+                        // Unpainted since the last flip: nothing is showing it.
+                        std::mem::take(&mut input.caret_painted)
+                            .then(|| until_caret_flip(input.caret_epoch.elapsed()))
+                    }) else {
+                        break;
+                    };
+                    cx.background_executor().timer(delay).await;
+                    let Ok(()) = weak.update(cx, |_, cx| cx.notify()) else {
+                        break;
+                    };
+                }
+            }));
+        }
+        caret_blink_on(self.caret_epoch.elapsed())
+    }
+
     /// Cursor position in text-local coordinates (top-left of glyph line).
     fn position_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
-        self.last_layout
-            .as_ref()?
-            .visual_position_for_byte_index(offset, self.last_line_height)
+        self.last_layout.as_ref()?.visual_position_for_byte_index(
+            self.last_mask
+                .as_ref()
+                .map_or(offset, |mask| mask.display_offset(offset)),
+            self.last_line_height,
+        )
     }
 
     /// Offset for a point in text-local coordinates.
@@ -799,9 +1015,12 @@ impl TextInput {
             layout.size(line_height).height,
             position,
             |local| {
-                layout
+                let offset = layout
                     .closest_byte_index_for_pixel_point(local, line_height)
-                    .unwrap_or_else(|index| index)
+                    .unwrap_or_else(|index| index);
+                self.last_mask
+                    .as_ref()
+                    .map_or(offset, |mask| mask.source_offset(offset))
             },
         )
     }
@@ -1023,6 +1242,7 @@ impl EntityInputHandler for TextInput {
             self.push_undo();
         }
         self.content = replacing_text(&self.content, range.clone(), new_text).into();
+        self.edits = self.edits.wrapping_add(1);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -1052,6 +1272,7 @@ impl EntityInputHandler for TextInput {
             self.push_undo();
         }
         self.content = replacing_text(&self.content, range.clone(), new_text).into();
+        self.edits = self.edits.wrapping_add(1);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -1060,14 +1281,14 @@ impl EntityInputHandler for TextInput {
         // The IME selection is relative to the newly inserted text, so it
         // must be resolved against `new_text` (not the whole content) and
         // anchored at the replacement start on both ends.
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| {
+        self.selected_range = new_selected_range_utf16.as_ref().map_or_else(
+            || range.start + new_text.len()..range.start + new_text.len(),
+            |range_utf16| {
                 let start = range.start + utf8_offset_for_utf16(new_text, range_utf16.start);
                 let end = range.start + utf8_offset_for_utf16(new_text, range_utf16.end);
                 start..end
-            })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+            },
+        );
         self.selection_reversed = false;
 
         self.emit_change(cx);
@@ -1106,6 +1327,55 @@ impl EntityInputHandler for TextInput {
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
         !self.disabled
+    }
+}
+
+// Source offsets remain UTF-8 bytes for editing and IME. The renderer sees
+// only bullets, so every geometry boundary needs the same explicit mapping.
+struct PasswordMask {
+    source: SharedString,
+    text: SharedString,
+    boundaries: Vec<usize>,
+}
+
+impl PasswordMask {
+    const BULLET: &'static str = "•";
+
+    fn new(source: SharedString) -> Self {
+        let mut boundaries: Vec<_> = source.grapheme_indices(true).map(|(i, _)| i).collect();
+        boundaries.push(source.len());
+        let text = Self::BULLET.repeat(boundaries.len() - 1).into();
+        Self {
+            source,
+            text,
+            boundaries,
+        }
+    }
+
+    fn display_offset(&self, source: usize) -> usize {
+        self.boundaries
+            .partition_point(|&offset| offset <= source)
+            .saturating_sub(1)
+            * Self::BULLET.len()
+    }
+
+    fn source_offset(&self, display: usize) -> usize {
+        self.boundaries[(display / Self::BULLET.len()).min(self.boundaries.len() - 1)]
+    }
+
+    fn display_range(&self, range: Range<usize>) -> Range<usize> {
+        self.display_offset(range.start)..self.display_offset(range.end)
+    }
+}
+
+pub(crate) fn context_click(
+    input: &Entity<TextInput>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let input = input.downgrade();
+    move |event, window, cx| {
+        let _ = input.update(cx, |input, cx| {
+            input.open_edit_menu(event.position, window, cx)
+        });
     }
 }
 
@@ -1158,6 +1428,7 @@ struct PrepaintState {
     layout: Option<Rc<gpui::ShapedText>>,
     line_height: Pixels,
     cursor: Option<PaintQuad>,
+    mask: Option<Rc<PasswordMask>>,
 }
 
 impl IntoElement for TextElement {
@@ -1184,16 +1455,38 @@ impl TextElement {
         let font_size = px(input_style.font_size);
         let multi_line = input.multi_line;
 
+        let mask = (input.password && !content.is_empty()).then(|| {
+            input
+                .mask
+                .as_ref()
+                .filter(|mask| mask.source == content)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(PasswordMask::new(content.clone())))
+        });
         let display_text = if content.is_empty() {
             input.placeholder.clone()
+        } else if let Some(mask) = &mask {
+            mask.text.clone()
         } else {
             content
         };
+        let selected_range = if let Some(mask) = mask.as_ref() {
+            mask.display_range(selected_range)
+        } else {
+            selected_range
+        };
+        let marked_range = marked_range.map(|range| {
+            if let Some(mask) = mask.as_ref() {
+                mask.display_range(range)
+            } else {
+                range
+            }
+        });
         let is_placeholder = input.content.is_empty();
         // Highlight spans, sanitised: dropped if they fall outside the text
         // or start on a character boundary that no longer exists, and
         // trimmed so none overlaps the one before it.
-        let spans = if is_placeholder {
+        let spans = if is_placeholder || input.password {
             Vec::new()
         } else {
             input
@@ -1216,10 +1509,14 @@ impl TextElement {
         };
         // Highlighters are public callbacks that may read external state,
         // so run them on every layout even when the content is unchanged.
-        if let Some(shaped) = &input.shaped
-            && shaped.key == key
-        {
-            return (Some(shaped.layout.clone()), window.line_height());
+        let cached = input
+            .shaped
+            .as_ref()
+            .filter(|shaped| shaped.key == key)
+            .map(|shaped| shaped.layout.clone());
+        self.input.update(cx, |input, _| input.mask = mask);
+        if let Some(layout) = cached {
+            return (Some(layout), window.line_height());
         }
 
         let runs = text_runs(&key);
@@ -1446,9 +1743,18 @@ impl Element for TextElement {
 
         // Cursor.
         let input = self.input.read(cx);
+        // Focus survives the window going to the back, but the caret does
+        // not show there, as in the platform's own fields, and a blink there
+        // would rebuild the window twice a second for nobody.
+        let focused = input.focus_handle.is_focused(window) && window.is_window_active();
+        let reduce_motion = cx.reduce_motion();
         let cursor_color = input.style.cursor_color;
         let selected_range = input.selected_range.clone();
-        let cursor_offset = input.cursor_offset();
+        let cursor_offset = input.mask.as_ref().map_or_else(
+            || input.cursor_offset(),
+            |mask| mask.display_offset(input.cursor_offset()),
+        );
+        let mask = input.mask.clone();
         let content_empty = input.content.is_empty();
         let multi_line = input.multi_line;
         let mut scroll_offset = input.scroll_offset;
@@ -1473,15 +1779,24 @@ impl Element for TextElement {
         }
         self.input
             .update(cx, |input, _| input.scroll_offset = scroll_offset);
+        let caret_visible = self.input.update(cx, |input, cx| {
+            input.update_caret(focused, reduce_motion, cx)
+        });
 
         let mut cursor = None;
-        if selected_range.is_empty()
+        if focused
+            && caret_visible
+            && selected_range.is_empty()
             && let Some(pos) = cursor_pos
         {
+            let (left, width) = snap_caret(
+                f32::from(bounds.left() + pos.x - scroll_offset),
+                window.scale_factor(),
+            );
             cursor = Some(
                 PaintQuad::new(Bounds::new(
-                    point(bounds.left() + pos.x - scroll_offset, bounds.top() + pos.y),
-                    size(px(1.5), line_height),
+                    point(px(left), bounds.top() + pos.y),
+                    size(px(width), line_height),
                 ))
                 .background(cursor_color),
             );
@@ -1491,6 +1806,7 @@ impl Element for TextElement {
             layout,
             line_height,
             cursor,
+            mask,
         }
     }
 
@@ -1536,6 +1852,7 @@ impl Element for TextElement {
         let layout = prepaint.layout.clone();
         self.input.update(cx, |input, _cx| {
             input.last_layout = layout;
+            input.last_mask = prepaint.mask.clone();
             input.last_line_height = line_height;
             input.last_bounds = Some(bounds);
         });
@@ -1544,7 +1861,24 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // The menu entity is only there while its menu is. Leaving it mounted
+        // rebuilds the item list on every later frame of the field.
+        if self
+            .edit_menu
+            .as_ref()
+            .is_some_and(|menu| menu.read(cx).menu_closed())
+        {
+            self.edit_menu = None;
+        }
+        if let Some(menu) = &self.edit_menu {
+            menu.update(cx, |menu, cx| {
+                if menu.palette != self.menu_palette {
+                    menu.palette = self.menu_palette;
+                    cx.notify();
+                }
+            });
+        }
+        let editor = div()
             .flex()
             .w_full()
             .key_context("TextInput")
@@ -1581,16 +1915,27 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::redo))
             .on_action(cx.listener(Self::enter))
             .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::show_edit_menu))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.open_edit_menu(event.position, window, cx)
+                }),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .text_size(px(self.style.font_size))
             .text_color(self.style.text_color)
-            .child(TextElement { input: cx.entity() })
+            .child(TextElement { input: cx.entity() });
+        div()
+            .w_full()
+            .child(editor)
+            .children(self.edit_menu.clone())
     }
 }
 
@@ -1603,6 +1948,63 @@ impl Focusable for TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caret_snaps_to_whole_device_pixels_at_every_scale() {
+        // At 1x a 1.5pt caret would straddle pixels; it now lands on whole
+        // pixels with a whole-pixel width, whatever the text length did to x.
+        for (left, scale, expected_left, expected_width) in [
+            (10.26, 1.0, 10.0, 2.0),
+            (10.74, 1.0, 11.0, 2.0),
+            (10.26, 2.0, 10.5, 1.5),
+            (10.24, 2.0, 10.0, 1.5),
+            (10.26, 0.0, 10.0, 2.0),
+            (10.26, f32::NAN, 10.0, 2.0),
+            (-3.26, 2.0, -3.5, 1.5),
+        ] {
+            assert_eq!(snap_caret(left, scale), (expected_left, expected_width));
+        }
+        // The snapped width is always at least one device pixel.
+        assert!(snap_caret(0.0, 0.4).1 * 0.4 >= 1.0);
+    }
+
+    #[test]
+    fn the_caret_blinks_on_and_off_without_overflowing() {
+        assert!(caret_blink_on(Duration::ZERO));
+        assert!(caret_blink_on(Duration::from_millis(499)));
+        assert!(!caret_blink_on(Duration::from_millis(500)));
+        assert!(!caret_blink_on(Duration::from_millis(999)));
+        assert!(caret_blink_on(Duration::from_millis(1000)));
+        assert!(!caret_blink_on(Duration::from_millis(1500)));
+        assert!(caret_blink_on(Duration::from_secs(400 * 365 * 24 * 3600)));
+    }
+
+    #[test]
+    fn password_offsets_round_trip_graphemes_in_both_directions() {
+        for source in ["", "Wi.il", "é漢", "e\u{301}👨‍👩‍👧‍👦🇷🇸", "a\n\tb"]
+        {
+            let mask = PasswordMask::new(source.to_owned().into());
+            assert_eq!(mask.text, "•".repeat(source.graphemes(true).count()));
+            for (i, &offset) in mask.boundaries.iter().enumerate() {
+                assert_eq!(mask.display_offset(offset), i * "•".len());
+                assert_eq!(mask.source_offset(i * "•".len()), offset);
+                assert!(source.is_char_boundary(offset));
+            }
+            assert_eq!(mask.source_offset(usize::MAX), source.len());
+            assert_eq!(mask.display_offset(usize::MAX), mask.text.len());
+            assert_eq!(mask.display_range(0..source.len()), 0..mask.text.len());
+        }
+    }
+
+    #[test]
+    fn password_offsets_inside_graphemes_snap_to_their_start() {
+        let mask = PasswordMask::new("e\u{301}漢👩‍💻".into());
+        for pair in mask.boundaries.windows(2) {
+            for offset in pair[0]..pair[1] {
+                assert_eq!(mask.source_offset(mask.display_offset(offset)), pair[0]);
+            }
+        }
+    }
 
     fn shape_key(text: &str) -> ShapeKey {
         ShapeKey {
@@ -1795,6 +2197,63 @@ mod tests {
                 px(expected)
             );
         }
+    }
+
+    #[test]
+    fn caret_flips_are_counted_from_the_epoch() {
+        for at in [0, 499, 500, 999, 1000, 1501, 60_000] {
+            let elapsed = Duration::from_millis(at);
+            let delay = until_caret_flip(elapsed);
+            assert!(delay > Duration::ZERO);
+            assert!(delay <= CARET_BLINK);
+            assert_ne!(
+                caret_blink_on(elapsed),
+                caret_blink_on(elapsed + delay),
+                "at={at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_masked_field_moves_and_selects_as_one_word_and_keeps_no_history() {
+        use gpui::{Render, TestApp, div, prelude::*};
+        struct Empty;
+        impl Render for Empty {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+        let mut app = TestApp::new();
+        let input = app.update(|cx| {
+            let palette = crate::ControlState::new().palette();
+            cx.new(|cx| {
+                TextInput::new(
+                    cx,
+                    "Password",
+                    false,
+                    InputStyle::from_palette(palette, 13.0),
+                )
+            })
+        });
+        let mut window = app.open_window(|_, _| Empty);
+        window.update(|_, window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_text("correct horse", cx);
+                input.set_password(true, cx);
+                // A choice made before the first render stands.
+                input.set_password(false, cx);
+                input.init_password(cx);
+                assert!(!input.is_masked());
+                input.set_password(true, cx);
+                assert_eq!(input.next_word_boundary(0), "correct horse".len());
+                assert_eq!(input.previous_word_boundary(7), 0);
+                input.move_to(0, cx);
+                input.word_right(&WordRight, window, cx);
+                assert_eq!(input.cursor_offset(), "correct horse".len());
+                input.push_undo();
+                assert!(input.undo_stack.is_empty() && input.redo_stack.is_empty());
+            });
+        });
     }
 
     #[test]

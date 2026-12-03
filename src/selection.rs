@@ -5,18 +5,17 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::{
-    ClickEvent, Context, Div, ElementId, KeyDownEvent, Modifiers, Rgba, SharedString, Window, div,
-    prelude::*, px,
+    ClickEvent, Context, Div, KeyDownEvent, Modifiers, Rgba, SharedString, Window, div, prelude::*,
+    px,
 };
 
 use crate::controls::{WidgetContext, scrollbar};
 use crate::keyboard::{self, Dismiss, Key};
 use crate::lighting;
 use crate::scroll::{ScrollAxis, scroll_fades};
-use crate::state::{ComboId, ControlHost, SWITCH_SLIDE};
+use crate::state::{ComboId, ControlHost, SWITCH_SLIDE, Tag};
 
 /// A list gesture, with the item identity rather than its changing position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,17 +122,9 @@ pub fn selectable_list<V: ControlHost, E: IntoElement>(
         // no longer drawn, not even the root's shortcuts.
         ctx.state().focus_root(window, ctx.cx);
     }
-    let rows: Vec<E> = rows.into_iter().collect();
-    // A short iterator would leave the arrows and Shift ranges reaching ids
-    // with no row drawn for them, and the keyboard vanishing along with the
-    // ring.
-    debug_assert_eq!(
-        rows.len(),
-        order.len(),
-        "selectable_list `{id}`: one row of content per id in `order`"
-    );
+    let mut rows = rows.into_iter();
     let mut list = div()
-        .id(ElementId::Name(format!("{id}-selection-scroll").into()))
+        .id(Tag::new((id, "selection-scroll")).element_id())
         .size_full()
         .flex()
         .flex_col()
@@ -141,18 +132,28 @@ pub fn selectable_list<V: ControlHost, E: IntoElement>(
         .overflow_y_scroll()
         .restrict_scroll_to_axis()
         .track_scroll(&scroll);
-    for (index, content) in rows.into_iter().take(order.len()).enumerate() {
+    let mut rendered = 0;
+    for (index, content) in rows.by_ref().take(order.len()).enumerate() {
+        rendered += 1;
         list = list.child(selectable_row(
-            id,
-            &order,
-            index,
-            index == active,
-            selection,
+            SelectableRow {
+                id,
+                order: &order,
+                index,
+                active: index == active,
+                selection,
+            },
             content,
             ctx.reborrow(),
             on_intent.clone(),
         ));
     }
+    // A mismatched iterator would leave the arrows and Shift ranges reaching ids
+    // with no row drawn for them, or drop rows silently.
+    debug_assert!(
+        rendered == order.len() && rows.next().is_none(),
+        "selectable_list `{id}`: one row of content per id in `order`"
+    );
     div()
         .relative()
         .overflow_hidden()
@@ -273,17 +274,27 @@ impl ListSelection {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn selectable_row<V: ControlHost>(
+struct SelectableRow<'a> {
     id: ComboId,
-    order: &Rc<[SharedString]>,
+    order: &'a Rc<[SharedString]>,
     index: usize,
     active: bool,
-    selection: &ListSelection,
+    selection: &'a ListSelection,
+}
+
+fn selectable_row<V: ControlHost>(
+    row: SelectableRow<'_>,
     content: impl IntoElement,
     ctx: WidgetContext<'_, '_, '_, V>,
     on_intent: OnIntent<V>,
 ) -> impl IntoElement {
+    let SelectableRow {
+        id,
+        order,
+        index,
+        active,
+        selection,
+    } = row;
     let WidgetContext { palette, view, cx } = ctx;
     let row_id = order[index].clone();
     let selected = selection.contains(&row_id);
@@ -300,10 +311,7 @@ fn selectable_row<V: ControlHost>(
     let key_order = order.clone();
 
     div()
-        .id(ElementId::NamedChild(
-            Arc::new(ElementId::Name(id.into())),
-            row_id.clone(),
-        ))
+        .id(Tag::new((id, "row", &row_id)).element_id())
         .relative()
         .min_w(px(0.0))
         .w_full()
