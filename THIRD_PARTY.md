@@ -14,7 +14,7 @@ Vampir's `gpui` dependency is [`gpui-ce`](https://github.com/gpui-ce/gpui-ce), t
 >
 > Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
 
-The full text of the Apache License, Version 2.0 is at <https://www.apache.org/licenses/LICENSE-2.0.txt> and ships inside the crates as `LICENSE-APACHE`. Vampir uses gpui-ce as published to crates.io and carries no modified copy of it.
+The full text of the Apache License, Version 2.0 is at <https://www.apache.org/licenses/LICENSE-2.0.txt> and ships inside the crates as `LICENSE-APACHE`. The published crate depends on gpui-ce as released to crates.io. This repository builds and tests against a patched copy under `vendor/`, which is excluded from the package; those patches are described in [`vendor/LOCAL_PATCHES.md`](vendor/LOCAL_PATCHES.md).
 
 ## Everything else
 

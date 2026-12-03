@@ -25,7 +25,7 @@ Vampir builds on [gpui-ce](https://github.com/gpui-ce/gpui-ce), the community ed
 
 ```toml
 [dependencies]
-vampir = "0.4"
+vampir = "0.4.2"
 gpui = { package = "gpui-ce", version = "0.3" }
 ```
 
@@ -36,6 +36,19 @@ gpui_ce_platform = { version = "0.3", features = ["font-kit", "runtime_shaders",
 ```
 
 `runtime_shaders` builds the Metal shaders when the app starts, so a Mac with only the command line tools can run it; `wayland` and `x11` are the Linux backends and are harmless elsewhere.
+
+Start the application with `vampir::run` rather than `Application::run`:
+
+```rust
+fn main() {
+    vampir::run(gpui_ce_platform::application(), |cx| {
+        vampir::bind_keys(cx);
+        // the app's own key bindings and menus, then cx.open_window(..)
+    });
+}
+```
+
+On macOS, gpui-ce 0.3.0 as published hangs before the first window when the launch closure opens a window or sets the menus, because it calls that closure while holding a lock those calls need. `vampir::run` calls it a moment later, once the lock is free, and is a plain `run` on the other platforms. No `[patch]` section is needed; the vendored GPUI-CE in this repository is only for the optional `command-bar-window` feature.
 
 ## How it works
 
@@ -105,7 +118,9 @@ The gallery supports both colour schemes:
 
 ## Features
 
-**Controls** — `button`, `icon_button` (with `glyph`), `switch`, `checkbox`, `radio_group`, `segmented`, `chip` / `chip_group`, `spinbox`, `text_field`, `text_area`, `search_field`, `combo`, `slider`, `progress_bar`, `spinner`, `badge`, `separator`, `scrollbar`, `caption`, `fading_text`.
+**Controls** — `button`, `icon_button` (with `glyph`), `switch`, `checkbox`, `radio_group`, `segmented`, `chip` / `chip_group`, `spinbox`, `text_field`, `password_field`, `text_area`, `search_field`, `combo`, `slider`, `progress_bar`, `spinner`, `badge`, `separator`, `scrollbar`, `caption`, `fading_text`.
+
+Text inputs include a right-click edit menu with standard editing actions, platform shortcuts, focus return and password restrictions. Password fields include an eye button inside the well for revealing the text.
 
 **Containers** — `tab_bar` and `tab_bar_layout` (natural, uniform-width horizontal, or vertical tabs; drag to reorder and optional close buttons) with `reorder`, `split_handle` + `split_area`, `collapsible`, `dialog`, `card` with `card_at`, `labelled`, `row` / `column`, `scroll_area`, `arriving`.
 
@@ -121,7 +136,7 @@ The gallery supports both colour schemes:
 
 **Lighting** — `lit`, `raised`, `recessed`, `panel`, `rim`, `glow`, `shade`, `ground`. These helpers keep gradients and shadows consistent across controls.
 
-**The host's root** — `root`, `handle_keys`, `handle_mouse`, `bind_keys`, `edit_menu`, `ui_font_face`.
+**The host's root** — `run`, `root`, `handle_keys`, `handle_mouse`, `bind_keys`, `edit_menu`, `ui_font_face`.
 
 ## The app icon
 
@@ -137,6 +152,8 @@ Getting it on screen takes something different on each platform: macOS hands App
 
 | | |
 |---|---|
+| [Rust practices](docs/rust-practices.md) | Ownership, efficient rendering, bounded memory and measured performance. |
+| [App recipes](docs/app-recipes.md) | App layouts, control choices, columns, window limits and persistent chrome. |
 | [Hosting](docs/hosting.md) | The `ControlHost` impl, pumping drags from the root, asking for frames, ids and themes. |
 | [Widgets](docs/widgets.md) | Every widget in the crate and what each is for. |
 | [Keyboard and focus](docs/keyboard.md) | How every control is reached and operated from the keyboard, and where the focus ring goes. |

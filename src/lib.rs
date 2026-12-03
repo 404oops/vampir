@@ -6,12 +6,14 @@
 //! the twenty-odd colours they use, and [`controls`] the widgets built from
 //! both.
 //!
-//! Nothing here knows about any particular application. A host stores a
-//! [`ControlState`], implements [`ControlHost`] for its view, puts the
-//! toolkit's handlers on its root with [`root`], and hands controls a
-//! [`Palette`]; every control is generic over that view.
+//! Nothing here knows about any particular application. A host starts with
+//! [`run`] in place of `Application::run`, stores a [`ControlState`],
+//! implements [`ControlHost`] for its view, puts the toolkit's handlers on
+//! its root with [`root`], and hands controls a [`Palette`]; every control is
+//! generic over that view.
 //!
-//! ```ignore
+//! ```no_run
+//! # use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Window, div};
 //! use vampir::{ControlHost, ControlState, controls, ButtonVariant};
 //!
 //! struct Editor { controls: ControlState }
@@ -20,12 +22,16 @@
 //!     fn control_state(&self) -> &ControlState { &self.controls }
 //!     fn control_state_mut(&mut self) -> &mut ControlState { &mut self.controls }
 //! }
+//! # impl Editor { fn save(&mut self, _cx: &mut Context<Self>) {} }
+//! # impl Render for Editor {
+//! #     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 //!
-//! // ...inside Editor::render:
 //! let palette = self.controls.palette();
 //! vampir::root(div().id("root"), self, cx)
 //!     .child(controls::button("save", "Save", ButtonVariant::Primary, true, palette, cx,
 //!         |editor, _window, cx| editor.save(cx)))
+//! #     }
+//! # }
 //! ```
 //!
 //! [`ControlState::palette`] is the palette of the [`theme`] every host
@@ -44,6 +50,7 @@ pub mod easing;
 #[cfg(feature = "app-icon")]
 pub mod icon;
 pub mod keyboard;
+pub mod launch;
 pub mod lighting;
 pub mod menu;
 pub mod overlay;
@@ -63,14 +70,15 @@ pub use command_bar::{
     is_command_bar_open, open_command_bar, set_command_bar_commands,
 };
 pub use containers::{
-    CARD_LIFT, DialogButton, Tab, TabBarLayout, arriving, card, card_at, collapsible, column,
-    dialog, labelled, reorder, row, scroll_area, split_area, split_handle, tab_bar, tab_bar_layout,
+    CARD_LIFT, DialogAction, DialogButton, Tab, TabBarLayout, arriving, card, card_at, collapsible,
+    column, dialog, labelled, reorder, row, scroll_area, split_area, split_handle, tab_bar,
+    tab_bar_layout,
 };
 pub use controls::{
     BadgeTone, ButtonVariant, CHIP_HEIGHT, CONTROL_HEIGHT, CONTROL_RADIUS, ChipSelection, Choice,
     SliderTrack, WidgetContext, badge, button, caption, checkbox, chip, chip_group, combo,
-    fading_text, glyph, icon_button, progress_bar, radio_group, scrollbar, search_field, segmented,
-    separator, slider, spinbox, spinner, switch, text_area, text_field,
+    fading_text, glyph, icon_button, password_field, progress_bar, radio_group, scrollbar,
+    search_field, segmented, separator, slider, spinbox, spinner, switch, text_area, text_field,
 };
 pub use data::{
     Column, SortDirection, TABLE_ROW_HEIGHT, TreeMove, TreeRow, flatten_tree, table_cell,
@@ -83,6 +91,7 @@ pub use keyboard::{
     Dismiss, FocusNext, FocusPrevious, Key, Orientation, bind_keys, edit_menu, handle_keys, key,
     move_focus, nudge, nudge_stepped, ring, ring_for, root, standard_bindings, step,
 };
+pub use launch::run;
 pub use lighting::{
     glow, ground, ground_at, lit, lit_at, lit_mix, lit_stops, panel, raised, recessed, rim, shade,
 };

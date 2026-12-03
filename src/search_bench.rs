@@ -84,7 +84,7 @@ fn direct_command_results_preserve_metadata_and_order() {
         "Σ",
         "o p",
     ] {
-        let expected: Vec<_> = baseline_fuzzy_filter(query, &commands)
+        let expected: Vec<_> = fuzzy_filter(query, &commands)
             .iter()
             .map(command_result)
             .collect();

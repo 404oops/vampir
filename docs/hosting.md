@@ -2,6 +2,23 @@
 
 This page covers the responsibilities of the view that renders Vampir controls. Most controls are simple functions. The host provides one `ControlState`, puts the toolkit's handlers on its root, and asks for frames while something animates.
 
+For application composition, start with [App recipes](app-recipes.md): choose the controls, columns, window limits and scroll structure before wiring the host. The gallery demonstrates the mechanics; its theme pickers and Last action footer serve the demonstration.
+
+## Start the application
+
+Launch through `vampir::run`, not `Application::run`:
+
+```rust
+fn main() {
+    vampir::run(gpui_ce_platform::application(), |cx| {
+        vampir::bind_keys(cx);
+        // the app's own bindings, actions and menus, then cx.open_window(..)
+    });
+}
+```
+
+gpui-ce 0.3.0 as published calls the launch closure on macOS while holding the platform's lock, and `open_window` and `set_menus` take the same lock, so an app launched with `Application::run` hangs with no window. `vampir::run` runs the closure on the next turn of the main thread, after the lock is released; elsewhere it is a plain `run`. With it, an app needs only the registry crates; the `[patch.crates-io]` section in this repository's manifest is only for the optional `command-bar-window` feature, below.
+
 ## Set up a host
 
 Three things, once:
@@ -56,6 +73,8 @@ impl Render for Editor {
 ```
 
 Only the first two methods of `ControlHost` are required. `track_dragged` and `tabs_reordered` have empty defaults, and you add them when you add the widget that needs them. `vampir::reorder` moves the item and keeps the selection on the item it was on.
+
+Call `self.controls.focus_root(window, cx)` once in the host's constructor too: with nothing focused a keystroke has no route, so the first Tab only starts walking once the root has the keyboard.
 
 `vampir::root` is `handle_keys` and `handle_mouse` together. It puts the toolkit's key handlers on the root (see [Keyboard and focus](keyboard.md#what-the-host-has-to-do)), the mouse handlers its drags need, and the root focus handle the keyboard falls back to when whatever had it has gone. Put `vampir::handle_mouse` on every `.occlude()`d surface of your own as well: an occluding panel swallows the move stream a drag underneath it depends on.
 
@@ -142,7 +161,7 @@ A host that removes whatever has focus — switching pages, say — calls `self.
 
 ## Key bindings and menus
 
-The keys that are the same in every application are the toolkit's. `vampir::bind_keys(cx)`, once at start-up, binds Tab, Shift-Tab and Escape to the toolkit's `FocusNext`, `FocusPrevious` and `Dismiss` actions, and the text-editing keymap (`Backspace`, `SelectAll`, `Copy`, …) in the `"TextInput"` context, in the dialect the platform expects. `vampir::root` puts the handlers on the root; see [Keyboard and focus](keyboard.md#what-the-host-has-to-do). `standard_bindings()` is the list on its own, for a host that wants to leave some out.
+The keys that are the same in every application are the toolkit's. `vampir::bind_keys(cx)`, once at start-up, binds Tab, Shift-Tab and Escape to the toolkit's `FocusNext`, `FocusPrevious` and `Dismiss` actions, and the text-editing keymap (`Backspace`, `SelectAll`, `Copy`, …) in the `"TextInput"` context, in the dialect the platform expects. `vampir::root` puts the handlers on the root; see [Keyboard and focus](keyboard.md#what-the-host-has-to-do). `standard_bindings()` is the list on its own, for a host that wants to leave some out — [The default keymap, and taking it over](keyboard.md#the-default-keymap-and-taking-it-over) covers the four ways to override it.
 
 Which key opens your command palette is your application's business, not a widget's, so everything else the toolkit leaves to you: it ships the actions and binds none of them. `shortcut_recorder` hands back a `Chord` with a `keystroke` ready for `KeyBinding`. Bind your own after `bind_keys`; a later binding for the same key wins.
 
@@ -157,3 +176,11 @@ Create and retain each `Entity<TextInput>` in the host constructor. `TextInput::
 `on_change` and `on_submit` run after the input update completes, with a snapshot of the triggering text, so a callback may update a weak host entity and the host operation may read its retained inputs. Route Enter and the submit button through that same operation. Avoid strong host captures, which form a reference cycle when the host owns the input. Preserve entered values on validation or operation failure. Dialog Tab navigation includes body fields and dropdowns as well as enabled footer buttons. When switching tabs or pages removes the focused element, call `controls.focus_root(window, cx)` before removal.
 
 The gallery exercises a submit callback that reads its own input through the host ([submission](input-submit.png)), and a dialog with a text field and a working dropdown above the panel in [dark](dialog-dropdown-dark.png) and [light](dialog-dropdown-light.png) schemes. Tab and Shift-Tab visit the field, dropdown and footer buttons without leaving the modal.
+
+For passwords, create a normal single-line `TextInput` and render `password_field(&input, palette, window, cx)`. It arms masking on the first render and shapes one bullet per grapheme, mapping displayed byte positions back to source positions for editing, selection, caret placement, scrolling and IME geometry. A transparent highlighter plus a separate bullet overlay uses two different sets of glyph advances, so its caret drifts from the visible text. The eye button inside the well reveals or re-masks the text: it is a tab stop, Space or Enter toggles it like a click, and it hands the keyboard back to the field. Masking is not forced on later renders, so the toggle persists; a host wanting its own reveal UI calls `set_password(false, cx)` and renders `text_field`, and `set_password(true, cx)` masks again. Read the original value with `text()` or `shared_text()`; callbacks receive the original text. Password mode ignores highlighters and disables copy/cut while masked while allowing paste. The original value and undo history remain in the input, as with other text fields. The caret snaps to whole device pixels so its width does not change with the text length, blinks at rest and stays solid while typing, moving or with reduced motion enabled.
+
+The gallery's password example is shown after Unicode paste and submission in [dark](password-field-dark.png) and [light](password-field-light.png) schemes; the caret sits immediately after the last bullet.
+
+Every `TextInput` includes a right-click edit menu, including fields inside search lists, numeric controls and dialogs. Hosts need no menu wiring. The field preserves a context-clicked selection, returns focus after menu activation or dismissal, and routes Undo, Redo, Cut, Copy, Paste, Delete and Select All through its normal editing operations. Menu actions follow selection, undo/redo history, clipboard text and password restrictions. A disabled field opens no menu and leaves the press to the host. Keyboard shortcuts work while the menu is open; Escape closes it and Tab/Shift-Tab return to normal host navigation. macOS also accepts Control-click, and Windows/Linux bind Shift-F10 and the Menu key. macOS and Windows expose their native character picker through Emoji & Symbols. These are plain text editors: Paste inserts clipboard text without rich formatting.
+
+The gallery shows the working field menu in [dark](field-menu-dark.png) and [light](field-menu-light.png) schemes, and [above a modal dialog](field-menu-dialog.png). Its Copy/Cut/Paste and Undo/Redo operations change the real input and clipboard; Escape closes only the menu and leaves the dialog open.

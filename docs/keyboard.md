@@ -25,7 +25,7 @@ They belong to different owners, and the split is the whole design.
 Two calls. `bind_keys` binds the keys that are the same in every application — Tab and Shift-Tab, which walk the window; Escape, which closes whatever is open; and the text-editing keymap for `TextInput`, in the macOS dialect or the Ctrl-key one as the platform expects — to the toolkit's own actions, `FocusNext`, `FocusPrevious` and `Dismiss`. `root` puts the handlers for those actions on the root element, where they arrive when no control has taken them itself, along with the mouse handlers the toolkit's drags need and the root focus handle described below:
 
 ```rust
-// Once, when the application starts:
+// Once, when the application starts, inside `vampir::run(application(), |cx| ..)`:
 vampir::bind_keys(cx);
 
 // On the root element of the view. The host's own actions go after it.
@@ -35,6 +35,8 @@ vampir::root(div().id("root"), self, cx)
 ```
 
 `root` is `handle_keys` and `handle_mouse` together; a host that tracks the mouse itself at the root uses `handle_keys` on its own. See [Hosting](hosting.md#drags).
+
+Give the keyboard somewhere to start: `self.controls.focus_root(window, cx)` when the window opens. With nothing focused a keystroke has no route, so the first Tab only starts walking once the root or a control has focus — the gallery focuses the root in its constructor.
 
 Tab goes through `move_focus` rather than `window.focus_next` directly: it closes any pop-up the keyboard is walking away from, and keeps Tab cycling inside a modal dialog while one is up. That has to happen on the action's side of the binding — in GPUI a keystroke that matches a binding is dispatched as that action and never reaches a key listener, so the dialog cannot intercept Tab itself.
 
@@ -47,6 +49,39 @@ Two more things come with it.
 **Moving the keyboard closes anything a pop-up has open.** A dropdown is a question the view is asking; walking to another control answers it by leaving, and a list still on screen looks as though the next key pressed will land in it. `move_focus` does it, and `ControlState::dismiss_popups` is the same in one call for a host that moves focus some other way.
 
 The application's own keys — ⌘K, ⌘S — are still the host's to bind, after `bind_keys`; a later binding for the same key wins, so a host can even take Escape for itself if it must. Write them with `secondary` for the platform's primary modifier — see [Hosting](hosting.md#key-bindings-and-menus). What the key *does* is usually one call: the gallery's ⌘K is `self.controls.toggle_palette(..)`.
+
+## The default keymap, and taking it over
+
+Vampir decides the default so a fresh app is keyboard-complete on day one; the default is a starting point, not a mandate. `bind_keys` installs exactly this and nothing more:
+
+| Default | What it does |
+|---|---|
+| Tab / Shift-Tab | Walk the window's tab stops, closing pop-ups on the way and trapping focus inside an open dialog. The first Tab after using the mouse only reveals the ring. |
+| Escape | Close whatever the toolkit has open, or pass `Dismiss` on to the host. |
+| The text-editing keymap, in the `"TextInput"` context | Backspace/Delete, arrows and selection, Home/End, word movement, Copy/Paste/Cut, Undo/Redo, Select All — ⌘ on macOS, Ctrl elsewhere, with Ctrl-Insert, Shift-Insert and Shift-Delete on Windows/Linux, and Shift-F10 or the Menu key opening the field menu there. |
+
+The application's own chords — Quit, Save, Close, ⌘K — are never in this list, because only the host knows what they do; bind those yourself and route menus and shortcuts to the same operation.
+
+When the app's own heuristics need to take over, there are four routes, cheapest first:
+
+**Bind after `bind_keys`.** A later binding for the same key wins, so taking a chord is one line: `cx.bind_keys([KeyBinding::new("escape", CloseInspector, None)])`. This is the usual way to take Escape or ⌘K for yourself.
+
+**Scope the override to a narrower context.** GPUI matches the most specific key context, so a binding in `"TextInput"` beats the same chord globally *only while a field has the keyboard*: `KeyBinding::new("secondary-k", InsertLink, Some("TextInput"))` inserts a link in your field while ⌘K still opens the palette everywhere else. A keystroke that matched a binding never reaches a key listener, so an override has to be a binding, not an `on_key_down`.
+
+**Edit the list.** `standard_bindings()` returns the `Vec<KeyBinding>`; filter it by the public action name and install the result yourself. Action names are namespaced — the toolkit's Escape is `"vampir::Dismiss"`. To drop it and use your own:
+
+```rust
+let bindings = vampir::standard_bindings()
+    .into_iter()
+    .filter(|binding| binding.action().name() != "vampir::Dismiss")
+    .chain([KeyBinding::new("escape", CloseInspector, None)])
+    .collect::<Vec<_>>();
+cx.bind_keys(bindings);
+```
+
+**Full takeover.** Do not call `bind_keys` at all; install your own list, using `standard_bindings()` only as a reference for the platform's dialects. The toolkit's actions (`FocusNext`, `FocusPrevious`, `Dismiss` and the `text_input` actions) are public, so your list can reuse as much or as little of the default as you like.
+
+What these routes do not cover is a control's *own* keys — Space on a button, arrows in a group. Those are handled inside the control rather than by the default keymap, and changing what they mean is a change to the control, not to your binding list.
 
 ## What each control does
 
@@ -69,7 +104,7 @@ The application's own keys — ⌘K, ⌘S — are still the host's to bind, afte
 | `color_pad` | Left and right move chroma, up and down move lightness. |
 | `swatch_grid` | Each swatch is a tab stop. |
 | `spinbox` | Up and down step the value from inside the field, Enter commits a typed one; the steppers are tab stops too. |
-| `text_field`, `text_area`, `search_field` | Tab stops. Their editing keys are bound by `bind_keys`; the actions are public for a host that wants them bound differently — see [Hosting](hosting.md#key-bindings-and-menus). |
+| `text_field`, `password_field`, `text_area`, `search_field` | Tab stops. Their editing keys are bound by `bind_keys`; the actions are public for a host that wants them bound differently — see [Hosting](hosting.md#key-bindings-and-menus). |
 | `shortcut_recorder` | Space or Enter begins recording; Escape cancels. The next chord is captured even if the host has already bound it, without executing that binding. |
 
 ## Keys a field passes on
@@ -120,3 +155,8 @@ The decisions are pure functions in [`keyboard`](../src/keyboard.rs), which is w
 - `step(key, orientation, current, len)` — where it moves in a group. Wraps, because a set of choices has no end to fall off.
 - `nudge` / `nudge_stepped` — where it moves along a range. Clamps, because a range does.
 - `tree_step(rows, index, key)` — where it moves in a tree. Does not wrap: a tree is content, and arriving back at the top after pressing down at the bottom loses a reader their place rather than saving them a keystroke.
+
+A password field's eye is a tab stop of its own, after the field: Space or Enter reveals or re-masks the text and hands the keyboard back to the field. The caret blinks only at rest — it is solid while typing or moving, and with reduced motion enabled it never blinks.
+
+## Field context menus
+Right-click a field for Undo, Redo, Cut, Copy, Paste, Delete and Select All. A selected range is preserved when clicked, including its trailing boundary. The menu uses the field's existing editing operations, keeps unavailable actions visible but disabled, and blocks Copy/Cut for password inputs. A disabled field opens no menu and leaves the right-click to whatever is underneath it. Escape closes the menu; Tab and Shift-Tab close it and continue the host's focus navigation. Arrow keys navigate the menu while edit shortcuts still work. macOS accepts Control-click and offers Emoji & Symbols (Control-Command-Space). Windows uses Ctrl-Y for Redo (Ctrl-Shift-Z also works) and offers its native character picker. Windows/Linux support Ctrl-Insert, Shift-Insert and Shift-Delete, plus Shift-F10 or the Menu key to open the field menu.

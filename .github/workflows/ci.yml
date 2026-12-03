@@ -57,3 +57,13 @@ jobs:
       # The library's own promise: two dependencies, on every platform.
       - name: Test without the app icon
         run: cargo test --no-default-features
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features command-bar-window
+
+      # The packaged manifest has no `[patch]`, so this builds the library
+      # as a dependent gets it: against GPUI-CE from crates.io, not vendor/.
+      - name: Build against published GPUI-CE
+        run: cargo package

@@ -58,9 +58,9 @@ use std::time::{Duration, Instant};
 
 use gpui::popup::{PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupOptions};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, MouseButton, Pixels, Render,
-    SharedString, Size, Subscription, Window, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, point, prelude::*, px, size,
+    App, AppContext as _, Bounds, Context, Entity, MouseButton, Pixels, Render, SharedString, Size,
+    Subscription, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 
 use crate::controls::WidgetContext;
@@ -206,11 +206,15 @@ pub fn open_command_bar<V: ControlHost>(
         let slot = bar_slot.clone();
         Some(cx.open_window(
             popup_window(
-                parent,
-                Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
-                PopupAnchor::TopLeft,
-                PopupGravity::BottomRight,
-                PopupConstraintAdjustment::empty(),
+                PopupOptions {
+                    parent,
+                    anchor_rect: Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))),
+                    anchor: PopupAnchor::TopLeft,
+                    gravity: PopupGravity::BottomRight,
+                    constraint_adjustment: PopupConstraintAdjustment::empty(),
+                    offset: point(px(0.0), px(0.0)),
+                    grab: false,
+                },
                 viewport,
                 false,
                 display_id,
@@ -274,13 +278,19 @@ pub fn open_command_bar<V: ControlHost>(
     };
 
     let bar_options = popup_window(
-        parent,
-        anchor_rect(viewport),
-        PopupAnchor::Top,
-        PopupGravity::Bottom,
-        PopupConstraintAdjustment::SLIDE_X
-            | PopupConstraintAdjustment::SLIDE_Y
-            | PopupConstraintAdjustment::RESIZE_Y,
+        PopupOptions {
+            parent,
+            anchor_rect: anchor_rect(viewport),
+            anchor: PopupAnchor::Top,
+            gravity: PopupGravity::Bottom,
+            constraint_adjustment: PopupConstraintAdjustment::SLIDE_X
+                | PopupConstraintAdjustment::SLIDE_Y
+                | PopupConstraintAdjustment::RESIZE_Y,
+            offset: point(px(0.0), px(0.0)),
+            // Wayland gives a popup the keyboard only with a grab; the other backends ignore
+            // this and go by `focus`.
+            grab: true,
+        },
         size(px(width), px(120.0)),
         true,
         display_id,
@@ -335,13 +345,8 @@ fn can_dim(cx: &App) -> bool {
 
 /// The options for a window anchored to `parent`: undecorated, fixed, its
 /// background clear so what it draws can fade in.
-#[allow(clippy::too_many_arguments)]
 fn popup_window(
-    parent: AnyWindowHandle,
-    anchor_rect: Bounds<Pixels>,
-    anchor: PopupAnchor,
-    gravity: PopupGravity,
-    constraint_adjustment: PopupConstraintAdjustment,
+    popup: PopupOptions,
     window_size: Size<Pixels>,
     focus: bool,
     display_id: Option<gpui::DisplayId>,
@@ -354,17 +359,7 @@ fn popup_window(
         titlebar: None,
         focus,
         show: true,
-        kind: WindowKind::AnchoredPopup(PopupOptions {
-            parent,
-            anchor_rect,
-            anchor,
-            gravity,
-            constraint_adjustment,
-            offset: point(px(0.0), px(0.0)),
-            // Wayland gives a popup the keyboard only with a grab; the other backends ignore
-            // this and go by `focus`.
-            grab: focus,
-        }),
+        kind: WindowKind::AnchoredPopup(popup),
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
@@ -639,10 +634,12 @@ impl Render for CommandBarWindow {
             window.resize(wanted);
         }
         let panel = palette_panel(
-            id,
-            &self.query,
-            list,
-            "No matching commands",
+            overlay::PaletteContent {
+                id,
+                query: &self.query,
+                list,
+                empty_message: "No matching commands",
+            },
             WidgetContext {
                 palette,
                 view: self,

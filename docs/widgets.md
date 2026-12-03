@@ -20,7 +20,8 @@ Every control animates its changes of state — the switch slides, the tick draw
 | `segmented` | Recessed track, one raised pill that slides to the chosen option. Two or three short options. |
 | `chip` / `chip_group` | Buttons sized to their own labels, in a wrapping row. For a choice with more options than a segmented control can carry but all worth showing: tags, a filter bar, twenty export formats. |
 | `spinbox` | Steppers around an editable value field. Writes each new value into the field, and Enter commits a typed one. |
-| `text_field` / `text_area` | Recessed wells around a `TextInput`. An input styled with `InputStyle::from_palette` is kept in step with the palette by the well around it. |
+| `password_field` | A single-line masked input with an eye button inside the well that reveals or re-masks the text, a tab stop like the field. Bullet layout drives the caret, selection, scrolling and hit testing; the host retains the original text. Copy and cut are disabled while masked, no undo history is kept, and double-click and word-wise movement treat the text as one word. Masking is visual only: IME composition and accessibility text still carry the real characters, because GPUI has no secure-input mode. |
+| `text_field` / `text_area` | Recessed wells around a `TextInput`, with an automatic right-click editing menu. An input styled with `InputStyle::from_palette` is kept in step with the palette by the well around it. |
 | `search_field` | Field with a magnifier and a clear button. |
 | `combo` | Pop-up menu button and its list. The list opens over the button with the current option on it, and is shifted to stay inside the window, so one near the bottom needs nothing special. |
 | `slider` | `SliderTrack::Continuous` or `Stepped { stops }`, which draws ticks and snaps. |
@@ -42,7 +43,7 @@ Closing the final tab leaves the bar empty and returns keyboard focus to the roo
 
 `split_area` is the invisible probe that turns a pointer position into a fraction. Put it inside the element the two panes share; the divider will not work without it. `reorder` is what a host does with a finished tab drag: it moves the item and keeps the selection on the item it was on.
 
-`dialog` is opened with `ControlState::open_dialog` and renders nothing otherwise. It fades in, takes the keyboard, keeps Tab among its buttons, and closes itself — fading out, handing the keyboard back — from a button, Enter, Escape or the scrim, before the host's callback runs.
+`dialog` is opened with `ControlState::open_dialog` and renders nothing otherwise. It fades in, takes the keyboard, keeps Tab inside the dialog — fields in the body as well as the buttons — and closes itself, fading out and handing the keyboard back, from a button, Enter, Escape or the scrim, before the host's callback runs.
 
 The page itself is laid out with the same vocabulary: `card` is the lit panel with a caption that everything sits on, `labelled` puts a caption over a control, `row` and `column` space controls the toolkit's way, `scroll_area` is a scrolling region on the window's ground with the edge fades and the overlay scrollbar it needs, and `arriving` fades content in and settles it into place each time what it shows changes. `card_at` is a card's colour at a given height, for anything inside one that has to blend into it, such as a scroll fade.
 

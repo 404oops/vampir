@@ -145,3 +145,20 @@ cargo test --lib --features command-bar-window pr_search_benchmark --config 'pro
 The flat-menu baseline had substantial scheduler noise (minimum 0.5277 µs, maximum 13.7824 µs); do not treat its median as a precise speedup. The JSON includes every sample range. Failed highlight matches still carry the previously documented 32-byte temporary-buffer tradeoff. The native-view placement cache and platform cleanup are not timed by these microbenchmarks.
 
 Additional best-practice changes in this update: borrowed matching until final result materialization; one normalized query and a reusable metadata buffer in ranked search; stable tie behavior with an allocation-free sort of uniquely indexed command scores; bounded native-command-bar caching with explicit invalidation; fewer native positioning/show calls when bounds/DPI/viewport are unchanged; native-view ownership and cleanup on all three backends; an interruptible X11 worker whose lifetime ends with its owner; fallible thread startup; narrower example/helper visibility; and a stored reveal duration instead of constructing `ControlState` every scrim frame. The command bar now inherits the host's slow-motion scale. Public toolkit signatures are preserved, apart from the additive `TextInput::shared_text()` accessor. No dependencies or vendored backend changes were added.
+
+## Re-folding in the rewritten scorer, measured again
+
+The 0.4.2 scorer ranks differently from the frozen baselines above: contiguous runs are preferred, query words match in order, Unicode case folding is shared with highlighting, and the length penalty is per source character rather than an eighth of one. Scores and order are therefore not comparable to the baseline; for a single ASCII query word both accept the same candidates, and `the_baseline_accepts_what_the_live_scorer_accepts_for_one_ascii_word` in `src/ownership_bench.rs` checks that.
+
+Its first version folded the query again for every candidate and allocated a fresh buffer per candidate. On this machine that cost 645 µs and 3.06 MB for a nonmatching query over 1,000 commands, against 189 µs and 78 KB for the baseline. Folding the query once, keeping two scratch buffers across a list, folding each label once and dropping the redundant per-character flags gives the table below, on the same M1 Pro and protocol (`cargo test --lib --features command-bar-window benchmark --config 'profile.dev.package.vampir.opt-level=3' -- --ignored --nocapture --test-threads=1`, 3 December 2026). Before is each suite's own frozen baseline, not the intermediate version.
+
+| Case | Before median (µs) | After median (µs) | Allocations | Requested bytes |
+|---|---:|---:|---:|---:|
+| `search_100_"ops"` | 22.8554 | 13.7980 | 408 → 13 | 61,263 → 17,312 |
+| `search_100_"zzzz"` | 18.6342 | 16.1924 | 400 → 11 | 7,635 → 4,712 |
+| `search_1000_"ops"` | 234.6525 | 137.3421 | 4,011 → 16 | 532,387 → 146,720 |
+| `search_1000_"zzzz"` | 187.0830 | 160.3013 | 4,000 → 11 | 77,835 → 4,712 |
+| `command_results_1000_"ops"` | 253.1356 | 140.8720 | 4,012 → 16 | 692,387 → 210,720 |
+| `command_results_1000_"zzzz"` | 187.5686 | 162.1887 | 4,000 → 11 | 77,835 → 4,712 |
+| `ranked_results_1000_"ops"` | 399.5933 | 172.2292 | 6,034 → 40 | 1,976,988 → 314,652 |
+| `ranked_results_1000_"zzzz"` | 1,069.2183 | 441.2201 | 16,000 → 9 | 5,038,230 → 3,368 |

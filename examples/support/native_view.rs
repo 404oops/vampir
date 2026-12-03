@@ -116,6 +116,7 @@ mod imp {
                 NSAutoresizingMaskOptions::ViewMinXMargin
                     | NSAutoresizingMaskOptions::ViewMinYMargin,
             );
+            // SAFETY: `spinner` is a valid main-thread `NSProgressIndicator`; `None` is a valid nil sender.
             unsafe { spinner.startAnimation(None) };
             container.addSubview(&spinner);
 
@@ -235,6 +236,7 @@ mod imp {
             }
             // 9 points, the size of the desktop's own text, at this scale.
             let height = -(12.0 * scale).round() as i32;
+            // SAFETY: creating a GDI font with valid static face name on the UI thread.
             let font = unsafe {
                 CreateFontW(
                     height,
@@ -256,6 +258,7 @@ mod imp {
             if font.is_invalid() {
                 return;
             }
+            // SAFETY: `self.hwnd` is our live child window and `font` is a valid GDI font handle.
             unsafe {
                 SendMessageW(
                     self.hwnd,
@@ -265,6 +268,7 @@ mod imp {
                 );
             }
             if let Some((old, _)) = self.font.replace(Some((font, scale))) {
+                // SAFETY: `old` is no longer selected into `self.hwnd` after `WM_SETFONT`.
                 let _ = unsafe { DeleteObject(old.into()) };
             }
         }
@@ -273,6 +277,7 @@ mod imp {
     impl Drop for View {
         fn drop(&mut self) {
             // The child must release its font before the GDI object goes away.
+            // SAFETY: `self.hwnd` and `self.parent` are valid window handles owned/observed by this view.
             unsafe {
                 if GetFocus() == self.hwnd {
                     let _ = SetFocus(Some(self.parent));
@@ -280,6 +285,7 @@ mod imp {
                 let _ = DestroyWindow(self.hwnd);
             }
             if let Some((font, _)) = self.font.take() {
+                // SAFETY: `self.hwnd` has been destroyed, so `font` is no longer referenced.
                 let _ = unsafe { DeleteObject(font.into()) };
             }
         }
@@ -293,11 +299,13 @@ mod imp {
                 return None;
             };
             let parent = HWND(handle.hwnd.get() as *mut _);
+            // SAFETY: querying the current module handle with `None` requires no external invariants.
             let instance = unsafe { GetModuleHandleW(None) }.ok()?;
             // Layered, because GPUI's window is `WS_EX_NOREDIRECTIONBITMAP`: it
             // draws only through DirectComposition, so a plain child has no
             // surface for the desktop compositor to show. A layered child
             // (Windows 8 and later) gets one of its own.
+            // SAFETY: `parent` is GPUI's live window handle and all strings are valid UTF-16 literals.
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_CLIENTEDGE | WS_EX_LAYERED,
@@ -323,6 +331,7 @@ mod imp {
                 font: Cell::new(None),
             };
             // Construct the owner first so a failed initialization destroys the child.
+            // SAFETY: `view.hwnd` is our live layered child window.
             unsafe { SetLayeredWindowAttributes(view.hwnd, COLORREF(0), 255, LWA_ALPHA) }.ok()?;
             view.match_font(window.scale_factor());
             Some(view)
@@ -330,6 +339,7 @@ mod imp {
 
         pub(super) fn place(&self, bounds: Option<Bounds<Pixels>>, window: &Window) {
             let Some(bounds) = bounds else {
+                // SAFETY: `self.hwnd` and `self.parent` are valid window handles on the UI thread.
                 unsafe {
                     // A hidden window keeps the keyboard if it had it, and
                     // every key would go to a control nobody can see.
@@ -344,6 +354,7 @@ mod imp {
             // The window may have moved to a monitor of another scale.
             self.match_font(scale);
             let device = |pixels: Pixels| (f32::from(pixels) * scale).round() as i32;
+            // SAFETY: `self.hwnd` is our live child window on the UI thread.
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,

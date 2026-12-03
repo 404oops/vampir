@@ -8,9 +8,9 @@
 //! already holds.
 
 use gpui::{
-    Anchor, Context, Div, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, PathBuilder, ScrollHandle, SharedString, Window, anchored, canvas, deferred,
-    div, point, prelude::*, px,
+    Anchor, AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle, SharedString, Window,
+    anchored, canvas, deferred, div, point, prelude::*, px,
 };
 use std::rc::Rc;
 
@@ -154,7 +154,7 @@ pub enum ButtonVariant {
 
 impl ButtonVariant {
     /// (resting fill, hover fill, label).
-    fn colors(self, palette: Palette) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
+    fn colors(self, palette: &Palette) -> (gpui::Rgba, gpui::Rgba, gpui::Rgba) {
         match self {
             ButtonVariant::Primary => (
                 palette.primary_fill,
@@ -187,11 +187,13 @@ pub fn button<V: ControlHost>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     build_button(
-        id.into(),
-        text,
-        variant,
-        enabled,
-        None,
+        ButtonSpec {
+            id: id.into(),
+            text,
+            variant,
+            enabled,
+            focus: None,
+        },
         palette,
         cx,
         Rc::new(on_click),
@@ -216,11 +218,13 @@ pub fn button_focused<V: ControlHost>(
     on_click: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     build_button(
-        id.into(),
-        text,
-        variant,
-        enabled,
-        Some(focus),
+        ButtonSpec {
+            id: id.into(),
+            text,
+            variant,
+            enabled,
+            focus: Some(focus),
+        },
         palette,
         cx,
         Rc::new(on_click),
@@ -229,19 +233,29 @@ pub fn button_focused<V: ControlHost>(
 
 type Press<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
-#[allow(clippy::too_many_arguments)]
-fn build_button<V: ControlHost>(
+struct ButtonSpec<'a> {
     id: ElementId,
-    text: &str,
+    text: &'a str,
     variant: ButtonVariant,
     enabled: bool,
-    focus: Option<&FocusHandle>,
+    focus: Option<&'a FocusHandle>,
+}
+
+fn build_button<V: ControlHost>(
+    spec: ButtonSpec<'_>,
     palette: Palette,
     cx: &mut Context<V>,
     on_click: Press<V>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<V> {
+    let ButtonSpec {
+        id,
+        text,
+        variant,
+        enabled,
+        focus,
+    } = spec;
     let dark = palette.is_dark;
-    let (fill, fill_hover, label_color) = variant.colors(palette);
+    let (fill, fill_hover, label_color) = variant.colors(&palette);
     let label: SharedString = SharedString::from(text);
 
     // The click and the key press are one action arriving two ways, and
@@ -308,7 +322,6 @@ fn build_button<V: ControlHost>(
 /// [`ease_out_cubic`]. The instant of the toggle is recorded in
 /// [`crate::ControlState`], so a first paint or a remount shows the end
 /// state without animating: only a real toggle slides.
-#[allow(clippy::too_many_arguments)]
 pub fn switch<V: ControlHost>(
     id: impl Into<ElementId>,
     checked: bool,
@@ -442,6 +455,10 @@ pub fn spinbox<V: ControlHost>(
         input.restyle(palette);
         input.disabled = !enabled;
     });
+    // Steppers and arrows move the number in the field when it is one, and
+    // the last committed value when the field is mid-edit and not a number.
+    let typed_now = edit_input.read(cx).shared_text();
+    let base = spin_step(&typed_now, value, 0, min, max);
     // The box draws its input, not its value, so a step writes the number
     // into the field before the host hears about it.
     let edit = edit_input.clone();
@@ -506,6 +523,10 @@ pub fn spinbox<V: ControlHost>(
     };
 
     div()
+        .on_mouse_down(
+            MouseButton::Right,
+            crate::text_input::context_click(edit_input),
+        )
         .w(px(SPINBOX_WIDTH))
         .h(px(CONTROL_HEIGHT))
         .flex_none()
@@ -527,18 +548,24 @@ pub fn spinbox<V: ControlHost>(
         // in GPUI in any case.
         .when(enabled, |el| {
             let step_down = key_step.clone();
+            let up_from = typed_from.clone();
+            let down_from = typed_from.clone();
             el.on_action(
                 cx.listener(move |this, _: &crate::text_input::Up, window, cx| {
-                    if value < max {
-                        key_step(this, (value + 1).min(max), window, cx);
+                    let text = up_from.read(cx).shared_text();
+                    let next = spin_step(&text, value, 1, min, max);
+                    if next != spin_step(&text, value, 0, min, max) {
+                        key_step(this, next, window, cx);
                         cx.notify();
                     }
                 }),
             )
             .on_action(
                 cx.listener(move |this, _: &crate::text_input::Down, window, cx| {
-                    if value > min {
-                        step_down(this, (value - 1).max(min), window, cx);
+                    let text = down_from.read(cx).shared_text();
+                    let next = spin_step(&text, value, -1, min, max);
+                    if next != spin_step(&text, value, 0, min, max) {
+                        step_down(this, next, window, cx);
                         cx.notify();
                     }
                 }),
@@ -562,11 +589,15 @@ pub fn spinbox<V: ControlHost>(
         .child(step_button(
             Tag::new((id_prefix, "spinbox-dec")).element_id(),
             "\u{2212}",
-            value > min,
+            base > min,
             cx,
-            Rc::new(move |this, window, cx| {
-                dec(this, (value - 1).max(min), window, cx);
-            }),
+            {
+                let dec_from = edit_input.clone();
+                Rc::new(move |this, window, cx| {
+                    let text = dec_from.read(cx).shared_text();
+                    dec(this, spin_step(&text, value, -1, min, max), window, cx);
+                })
+            },
         ))
         .child(
             div()
@@ -579,21 +610,32 @@ pub fn spinbox<V: ControlHost>(
         .child(step_button(
             Tag::new((id_prefix, "spinbox-inc")).element_id(),
             "+",
-            value < max,
+            base < max,
             cx,
-            Rc::new(move |this, window, cx| {
-                inc(this, (value + 1).min(max), window, cx);
-            }),
+            {
+                let inc_from = edit_input.clone();
+                Rc::new(move |this, window, cx| {
+                    let text = inc_from.read(cx).shared_text();
+                    inc(this, spin_step(&text, value, 1, min, max), window, cx);
+                })
+            },
         ))
 }
 
 /// A spin box's new value on its way to the host.
 type Commit<V> = Rc<dyn Fn(&mut V, i32, &mut Window, &mut Context<V>)>;
 
+/// The number a step lands on. A field that parses is the base; anything
+/// else steps from the last committed value. The result stays inside the range.
+fn spin_step(text: &str, committed: i32, delta: i32, min: i32, max: i32) -> i32 {
+    let base = text.trim().parse::<i32>().unwrap_or(committed);
+    base.clamp(min, max).saturating_add(delta).clamp(min, max)
+}
+
 // ---- Text field and area ----------------------------------------------------
 
 /// Recessed well, plus the accent glow while focused.
-fn well_shadows(palette: Palette, focused: bool) -> Vec<gpui::BoxShadow> {
+fn well_shadows(palette: &Palette, focused: bool) -> Vec<gpui::BoxShadow> {
     let mut shadows = lighting::recessed(palette.is_dark);
     if focused {
         shadows.push(lighting::glow(
@@ -603,6 +645,123 @@ fn well_shadows(palette: Palette, focused: bool) -> Vec<gpui::BoxShadow> {
         ));
     }
     shadows
+}
+
+/// The button inside the right edge of a field's well: the search clear,
+/// the password reveal.
+const ACCESSORY_SIZE: f32 = 16.0;
+const ACCESSORY_RIGHT: f32 = 6.0;
+/// Room the well keeps for it on the right, so text never runs underneath.
+const ACCESSORY_PAD_H: f32 = ACCESSORY_SIZE + ACCESSORY_RIGHT + TEXT_FIELD_PAD_H;
+
+/// One accessory button: a round hover target, a tab stop while its field
+/// is enabled, and the same action whether it is clicked or Enter is
+/// pressed. Focus goes back to the field, as the platform's own do.
+fn field_accessory<V: ControlHost>(
+    input: &Entity<TextInput>,
+    name: impl std::hash::Hash,
+    palette: Palette,
+    enabled: bool,
+    glyph: AnyElement,
+    cx: &mut Context<V>,
+    on_press: impl Fn(&mut TextInput, &mut Window, &mut Context<TextInput>) + 'static,
+) -> gpui::Stateful<Div> {
+    let click_input = input.clone();
+    let key_input = input.clone();
+    let on_key = Rc::new(on_press);
+    let on_click = on_key.clone();
+    let mut button = div()
+        .id(Tag::new((&name, input.entity_id(), "button")).element_id())
+        .absolute()
+        .right(px(ACCESSORY_RIGHT))
+        .top(px((CONTROL_HEIGHT - 2.0 - ACCESSORY_SIZE) / 2.0))
+        .w(px(ACCESSORY_SIZE))
+        .h(px(ACCESSORY_SIZE))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |style| style.bg(palette.row_hover));
+    if enabled {
+        button = button
+            .child(
+                keyboard::ring(
+                    Tag::new((name, input.entity_id(), "ring")).element_id(),
+                    8.0,
+                    palette,
+                )
+                .on_key_down(cx.listener(
+                    move |_host, event: &KeyDownEvent, window, cx| {
+                        if keyboard::key(event) == Some(Key::Activate) {
+                            cx.stop_propagation();
+                            key_input.update(cx, |input, cx| {
+                                window.focus(&input.focus_handle, cx);
+                                on_key(input, window, cx);
+                            });
+                            cx.notify();
+                        }
+                    },
+                )),
+            )
+            .on_click(cx.listener(move |_host, _event, window, cx| {
+                click_input.update(cx, |input, cx| {
+                    window.focus(&input.focus_handle, cx);
+                    on_click(input, window, cx);
+                });
+                cx.notify();
+            }));
+    }
+    button.child(glyph)
+}
+
+/// Recessed well shared by the single-line fields. `accessory` sits at the
+/// right inside the well (the password field's reveal button).
+fn text_well<V: ControlHost>(
+    input: &Entity<TextInput>,
+    palette: Palette,
+    window: &Window,
+    cx: &mut Context<V>,
+    accessory: Option<AnyElement>,
+) -> Div {
+    input.update(cx, |input, _cx| {
+        input.restyle(palette);
+    });
+    let focused = input.read(cx).focus_handle.is_focused(window);
+    let click_input = input.clone();
+    div()
+        .h(px(CONTROL_HEIGHT))
+        .w_full()
+        .pl(px(TEXT_FIELD_PAD_H))
+        .pr(px(if accessory.is_some() {
+            ACCESSORY_PAD_H
+        } else {
+            TEXT_FIELD_PAD_H
+        }))
+        .relative()
+        .flex()
+        .items_center()
+        .rounded(px(CONTROL_RADIUS))
+        .bg(palette.field_surface)
+        .border_1()
+        .border_color(if focused {
+            palette.accent
+        } else {
+            palette.field_border
+        })
+        .shadow(well_shadows(&palette, focused))
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
+                click_input.update(cx, |input, cx| {
+                    input.handle_chrome_mouse_down(event, window, cx)
+                });
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, crate::text_input::context_click(input))
+        .child(input.clone())
+        .children(accessory)
 }
 
 /// Single-line text field: a recessed well around a [`TextInput`].
@@ -618,36 +777,40 @@ pub fn text_field<V: ControlHost>(
     window: &Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    input.update(cx, |input, _cx| {
-        input.restyle(palette);
-    });
-    let focused = input.read(cx).focus_handle.is_focused(window);
-    let click_input = input.clone();
-    div()
-        .h(px(CONTROL_HEIGHT))
-        .w_full()
-        .px(px(TEXT_FIELD_PAD_H))
-        .flex()
-        .items_center()
-        .rounded(px(CONTROL_RADIUS))
-        .bg(palette.field_surface)
-        .border_1()
-        .border_color(if focused {
-            palette.accent
-        } else {
-            palette.field_border
-        })
-        .shadow(well_shadows(palette, focused))
-        .overflow_hidden()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
-                click_input.update(cx, |input, cx| {
-                    input.handle_chrome_click(event.position, window, cx)
-                });
-            }),
-        )
-        .child(input.clone())
+    text_well(input, palette, window, cx, None)
+}
+
+/// A single-line password field with a reveal button inside the well.
+///
+/// Masking is armed on the first render, not forced afterwards, so the eye
+/// at the right — a tab stop, like the field — toggles between bullets and
+/// text without the host wiring anything. Toggling hands the keyboard back
+/// to the field, and the input keeps the original value throughout: copy
+/// and cut stay disabled while masked, and paste, selection, editing and
+/// submission work as in [`text_field`]. A host that wants its own reveal
+/// UI can still call [`TextInput::set_password`] and render [`text_field`].
+pub fn password_field<V: ControlHost>(
+    input: &Entity<TextInput>,
+    palette: Palette,
+    window: &Window,
+    cx: &mut Context<V>,
+) -> impl IntoElement {
+    input.update(cx, |input, cx| input.init_password(cx));
+    let masked = input.read(cx).is_masked();
+    let enabled = !input.read(cx).disabled;
+    let reveal = field_accessory(
+        input,
+        "password-reveal",
+        palette,
+        enabled,
+        eye_glyph(masked, palette.text_secondary).into_any_element(),
+        cx,
+        |input, _window, cx| {
+            let masked = !input.is_masked();
+            input.set_password(masked, cx);
+        },
+    );
+    text_well(input, palette, window, cx, Some(reveal.into_any_element()))
 }
 
 /// Multi-line text area in the same recessed well.
@@ -687,7 +850,7 @@ pub fn text_area<V: ControlHost>(
         } else {
             palette.area_border
         })
-        .shadow(well_shadows(palette, focused))
+        .shadow(well_shadows(&palette, focused))
         .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
         .overflow_y_scroll()
         // A sideways gesture must not scroll this. GPUI maps an x-delta onto
@@ -699,11 +862,12 @@ pub fn text_area<V: ControlHost>(
                 MouseButton::Left,
                 cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
                     click_input.update(cx, |input, cx| {
-                        input.handle_chrome_click(event.position, window, cx)
+                        input.handle_chrome_mouse_down(event, window, cx)
                     });
                 }),
             )
         })
+        .on_mouse_down(MouseButton::Right, crate::text_input::context_click(input))
         .child(input.clone())
 }
 
@@ -772,7 +936,6 @@ fn open_list(state: &mut ControlState, id: ComboId, chosen: usize, count: usize)
 ///
 /// `id` is both the element id and the pop-up's identity in
 /// [`crate::ControlState`], so no two pop-ups in one view may share it.
-#[allow(clippy::too_many_arguments)]
 pub fn combo<V: ControlHost>(
     id: ComboId,
     current_index: usize,
@@ -1208,7 +1371,7 @@ pub fn slider<V: ControlHost>(
                 .bg(palette.field_border)
                 .relative()
                 .child(track_probe(id, weak))
-                .children(stops.map(|stops| tick_marks(stops, palette)))
+                .children(stops.map(|stops| tick_marks(stops, &palette)))
                 .child(
                     div()
                         .absolute()
@@ -1261,8 +1424,9 @@ pub(crate) fn track_probe<V: ControlHost>(
 
 /// Ticks under a stepped track: one short mark per stop, the end ones
 /// pulled inside the track so they are not clipped by its rounded caps.
-fn tick_marks(stops: u32, palette: Palette) -> impl IntoElement {
+fn tick_marks(stops: u32, palette: &Palette) -> impl IntoElement {
     let last = (stops - 1) as f32;
+    let tick_color = palette.field_border_strong;
     div()
         .absolute()
         .inset_0()
@@ -1275,7 +1439,7 @@ fn tick_marks(stops: u32, palette: Palette) -> impl IntoElement {
                 .ml(px(-0.5))
                 .w(px(1.0))
                 .h(px(4.0))
-                .bg(palette.field_border_strong)
+                .bg(tick_color)
                 .opacity(0.7)
         }))
 }
@@ -1284,7 +1448,6 @@ fn tick_marks(stops: u32, palette: Palette) -> impl IntoElement {
 
 /// Checkbox with an optional label to its right. The whole row is the hit
 /// target, label included, because a 14px square is a poor one.
-#[allow(clippy::too_many_arguments)]
 pub fn checkbox<V: ControlHost>(
     id: impl Into<ElementId>,
     checked: bool,
@@ -1406,7 +1569,6 @@ pub fn checkbox<V: ControlHost>(
 /// Segmented control: a recessed track with one raised segment for the
 /// current choice. Use it instead of a pop-up when there are two or three
 /// options and they are worth showing at once.
-#[allow(clippy::too_many_arguments)]
 pub fn segmented<V: ControlHost>(
     id: &'static str,
     options: &[String],
@@ -1896,7 +2058,6 @@ impl ChipSelection<'_> {
 /// [`chip_group`] does exactly that for a plain list of labels; reach for
 /// `chip` directly when each one needs something of its own, such as a value
 /// to send rather than an index.
-#[allow(clippy::too_many_arguments)]
 pub fn chip<V: ControlHost>(
     id: impl Into<ElementId>,
     label: &str,
@@ -1978,7 +2139,6 @@ pub fn chip<V: ControlHost>(
 /// Single or multiple selection, depending on the [`ChipSelection`] handed
 /// in; either way the callback reports the chip that was clicked and the
 /// host decides what that means.
-#[allow(clippy::too_many_arguments)]
 pub fn chip_group<V: ControlHost>(
     id: &'static str,
     options: &[String],
@@ -2060,7 +2220,6 @@ fn radio_tab_stop(choices: &[Choice], selected: usize, enabled: bool) -> Option<
 /// Reach for it over [`segmented`] when the choices need explaining, or when
 /// there are more than about three: a segmented control sized for prose
 /// stops looking like one control.
-#[allow(clippy::too_many_arguments)]
 pub fn radio_group<V: ControlHost>(
     id: &'static str,
     choices: &[Choice],
@@ -2232,116 +2391,75 @@ pub fn search_field<V: ControlHost>(
     input.update(cx, |input, _cx| {
         input.restyle(palette);
     });
-    let focused = input.read(cx).focus_handle.is_focused(window);
     let has_text = !input.read(cx).content.is_empty();
+    let enabled = !input.read(cx).disabled;
     let glyph: gpui::Hsla = crate::color::to_hsla(palette.text_secondary);
-    let click_input = input.clone();
-    let clear_input = input.clone();
-    let key_clear = input.clone();
-
-    div()
-        .h(px(CONTROL_HEIGHT))
-        .w_full()
-        .pl(px(28.0))
-        .pr(px(if has_text { 26.0 } else { 9.0 }))
-        .relative()
-        .flex()
-        .items_center()
-        .rounded(px(CONTROL_RADIUS))
-        .bg(palette.field_surface)
-        .border_1()
-        .border_color(if focused {
-            palette.accent
-        } else {
-            palette.field_border
-        })
-        .shadow(well_shadows(palette, focused))
-        .overflow_hidden()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
-                click_input.update(cx, |input, cx| {
-                    input.handle_chrome_click(event.position, window, cx)
-                });
-            }),
-        )
+    let magnifier = div()
+        .absolute()
+        .left(px(8.0))
+        .top(px((CONTROL_HEIGHT - 2.0 - 14.0) / 2.0))
+        .w(px(14.0))
+        .h(px(14.0))
         .child(
-            div()
-                .absolute()
-                .left(px(8.0))
-                .top(px((CONTROL_HEIGHT - 2.0 - 14.0) / 2.0))
-                .w(px(14.0))
-                .h(px(14.0))
-                .child(
-                    canvas(
-                        |_bounds, _window, _cx| {},
-                        move |bounds, _state, window, _cx| {
-                            let origin = bounds.origin;
-                            let mut builder = PathBuilder::stroke(px(1.3));
-                            // A ring approximated by a dodecagon: at 10px
-                            // across, a circle and this are the same
-                            // picture, and this needs no curve support.
-                            let (cx_, cy, r) = (origin.x + px(6.0), origin.y + px(6.0), 4.3f32);
-                            for step in 0..=12 {
-                                let angle = step as f32 * std::f32::consts::TAU / 12.0;
-                                let at = point(cx_ + px(r * angle.cos()), cy + px(r * angle.sin()));
-                                if step == 0 {
-                                    builder.move_to(at);
-                                } else {
-                                    builder.line_to(at);
-                                }
-                            }
-                            builder.move_to(point(origin.x + px(9.2), origin.y + px(9.2)));
-                            builder.line_to(point(origin.x + px(13.0), origin.y + px(13.0)));
-                            if let Ok(path) = builder.build() {
-                                window.paint_path(path, glyph);
-                            }
-                        },
-                    )
-                    .size_full(),
-                ),
-        )
-        .child(input.clone())
-        .when(has_text, |el| {
-            el.child(
-                div()
-                    .id(Tag::new((id, "search-clear")).element_id())
-                    .relative()
-                    .child(
-                        keyboard::ring("ring", 8.0, palette).on_key_down(cx.listener(
-                            move |_host, event: &KeyDownEvent, window, cx| {
-                                if keyboard::key(event) == Some(Key::Activate) {
-                                    cx.stop_propagation();
-                                    key_clear.update(cx, |input, cx| {
-                                        window.focus(&input.focus_handle, cx);
-                                        input.set_text("", cx);
-                                    });
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                    .absolute()
-                    .right(px(6.0))
-                    .top(px((CONTROL_HEIGHT - 2.0 - 16.0) / 2.0))
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(palette.row_hover))
-                    .on_click(cx.listener(move |_host, _event, window, cx| {
-                        clear_input.update(cx, |input, cx| {
-                            window.focus(&input.focus_handle, cx);
-                            input.set_text("", cx);
-                        });
-                        cx.notify();
-                    }))
-                    .child(cross_glyph(7.0, palette.text_secondary)),
+            canvas(
+                |_bounds, _window, _cx| {},
+                move |bounds, _state, window, _cx| {
+                    let origin = bounds.origin;
+                    let mut builder = PathBuilder::stroke(px(1.3));
+                    // A ring approximated by a dodecagon: at 10px across, a
+                    // circle and this are the same picture, and this needs
+                    // no curve support.
+                    stroke_polygon(&mut builder, origin + point(px(6.0), px(6.0)), 4.3, 4.3, 12);
+                    builder.move_to(point(origin.x + px(9.2), origin.y + px(9.2)));
+                    builder.line_to(point(origin.x + px(13.0), origin.y + px(13.0)));
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, glyph);
+                    }
+                },
             )
-        })
+            .size_full(),
+        );
+    let clear = has_text.then(|| {
+        field_accessory(
+            input,
+            (id, "search-clear"),
+            palette,
+            enabled,
+            cross_glyph(7.0, palette.text_secondary).into_any_element(),
+            cx,
+            |input, _window, cx| input.set_text("", cx),
+        )
+        .into_any_element()
+    });
+    let well = text_well(input, palette, window, cx, clear);
+    // The magnifier takes the left inset a plain field pads with, and the
+    // clear button needs a little less room than the reveal's.
+    well.pl(px(28.0))
+        .pr(px(if has_text { 26.0 } else { 9.0 }))
+        .child(magnifier)
+}
+
+/// A closed outline around `centre` with the given radii. Drawn glyphs use
+/// polygons rather than curves: at this size the picture is the same.
+fn stroke_polygon(
+    builder: &mut PathBuilder,
+    centre: Point<Pixels>,
+    rx: f32,
+    ry: f32,
+    segments: usize,
+) {
+    for step in 0..=segments {
+        let angle = step as f32 * std::f32::consts::TAU / segments as f32;
+        let at = point(
+            centre.x + px(rx * angle.cos()),
+            centre.y + px(ry * angle.sin()),
+        );
+        if step == 0 {
+            builder.move_to(at);
+        } else {
+            builder.line_to(at);
+        }
+    }
 }
 
 /// A close or clear cross `size` points across, drawn rather than set in
@@ -2364,6 +2482,33 @@ pub(crate) fn cross_glyph(size: f32, color: gpui::Rgba) -> impl IntoElement {
     )
     .w(px(size))
     .h(px(size))
+}
+
+/// An eye for the password reveal button: open while the text is masked
+/// (click to reveal), struck through once it is showing (click to mask
+/// again). Drawn rather than set in type, as with the clear cross.
+fn eye_glyph(masked: bool, color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds, _state, window, _cx| {
+            let (x, y) = (bounds.origin.x, bounds.origin.y);
+            let mut builder = PathBuilder::stroke(px(1.1));
+            // The outline: an ellipse squashed to an almond, 16 segments.
+            let centre = point(x + px(7.0), y + px(7.0));
+            stroke_polygon(&mut builder, centre, 6.0, 3.6, 16);
+            // The pupil, as a dodecagon like the search magnifier's ring.
+            stroke_polygon(&mut builder, centre, 1.7, 1.7, 12);
+            if !masked {
+                builder.move_to(point(x + px(1.5), y + px(12.5)));
+                builder.line_to(point(x + px(12.5), y + px(1.5)));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(14.0))
+    .h(px(14.0))
 }
 
 // ---- Spinner and badges -----------------------------------------------------
@@ -2403,8 +2548,7 @@ pub fn spinner(size: f32, palette: Palette) -> impl IntoElement {
                     // A wall-clock phase keeps separate spinners in step.
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
-                        .map(spinner_phase)
-                        .unwrap_or(0.0)
+                        .map_or(0.0, spinner_phase)
                 };
                 let start = phase * std::f32::consts::TAU;
                 let origin = bounds.origin;
@@ -2474,6 +2618,21 @@ pub fn badge(text: &str, tone: BadgeTone, palette: Palette) -> impl IntoElement 
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_step_uses_a_typed_integer_and_clamps() {
+        assert_eq!(spin_step("12", 4, 1, 0, 20), 13);
+        assert_eq!(spin_step("12", 4, -1, 0, 20), 11);
+        assert_eq!(spin_step("nope", 4, 1, 0, 20), 5);
+        assert_eq!(spin_step("99", 4, 1, 0, 20), 20);
+        assert_eq!(spin_step("0", 4, -1, 0, 20), 0);
+        assert_eq!(spin_step(" 8 ", 4, 0, 0, 20), 8);
+        // An out-of-range entry steps down from the bound, as the arrow keys
+        // and the buttons both do.
+        assert_eq!(spin_step("99", 4, -1, 0, 20), 19);
+        assert_eq!(spin_step("-9", 4, 1, 0, 20), 1);
+        assert_eq!(spin_step("99", 4, 0, 0, 20), 20);
+    }
 
     #[test]
     fn spinner_phase_walks_the_second() {

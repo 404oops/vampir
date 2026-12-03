@@ -7,14 +7,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    Context, ElementId, KeyDownEvent, KeyUpEvent, Keystroke, SharedString, Window, div, prelude::*,
-    px,
+    Context, KeyDownEvent, KeyUpEvent, Keystroke, SharedString, Window, div, prelude::*, px,
 };
 
 use crate::controls::WidgetContext;
 use crate::controls::{CONTROL_HEIGHT, CONTROL_RADIUS};
 use crate::lighting;
-use crate::state::{ComboId, ControlHost};
+use crate::state::{ComboId, ControlHost, Tag};
 
 /// A captured key chord, in gpui's own keystroke notation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,8 +129,10 @@ pub fn display_keystroke(keystroke: &Keystroke) -> String {
 /// that does not parse is shown as it is, which beats an empty label.
 pub fn display(binding: &str) -> SharedString {
     Keystroke::parse(binding)
-        .map(|keystroke| display_keystroke(&keystroke))
-        .unwrap_or_else(|_| binding.to_string())
+        .map_or_else(
+            |_| binding.to_string(),
+            |keystroke| display_keystroke(&keystroke),
+        )
         .into()
 }
 
@@ -184,7 +185,7 @@ pub fn shortcut_recorder<V: ControlHost>(
     let on_click_record = on_record.clone();
 
     div()
-        .id(ElementId::Name(format!("{id}-recorder").into()))
+        .id(Tag::new((id, "recorder")).element_id())
         // The recorder is a tab stop like any other field: it is where a
         // chord gets typed, so the keyboard has to be able to get to it.
         .relative()

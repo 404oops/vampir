@@ -2,6 +2,8 @@
 
 This guide explains the visual and interaction decisions behind Vampir. Use it when adding or changing a control so the toolkit continues to feel like a coherent set of parts.
 
+For whole-window composition, follow [App recipes](app-recipes.md). It covers control selection, side-by-side sections, window sizing and persistent chrome; the rules below cover the surfaces and interactions inside that structure.
+
 ## Light comes from above
 
 Everything reads as a physical surface lit from the top. That is the entire visual thesis, and `lighting` is the whole vocabulary:

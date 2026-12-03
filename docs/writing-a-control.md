@@ -11,6 +11,8 @@ Most controls follow the same small pattern. This page explains that pattern and
 
 `ControlState` is the exception, and it is a short list on purpose: which pop-up is open and how far into its fade, what each animated control showed last frame, where things painted, and what is being dragged. Everything a control remembers about itself goes in one table, under a `Tag` built from a tuple — `(id, "pill-x")`, `(id, "shown", &row.id)` — never a `format!` string, and is retired by `animating()` a frame or two after the control stops rendering. If you want to add a field to it, the question to answer first is why the host cannot own that instead, and the second is why it cannot be a record like the rest.
 
+For ownership, allocation and hot-path decisions, follow [Writing efficient Rust apps](rust-practices.md). Keep the control shape above while applying those practices.
+
 ## Common implementation issues
 
 **Building children in a loop.** Build children in a `for` loop, not in `.children(map(..))`, whenever each child needs `cx` for a listener. A closure passed to `map` is `FnMut` and cannot hand `&mut Context` out twice. Reborrow per iteration:

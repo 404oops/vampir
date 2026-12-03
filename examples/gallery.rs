@@ -213,6 +213,7 @@ struct Gallery {
     // Fields page.
     dialog_destination: usize,
     dialog_name: Entity<TextInput>,
+    password: Entity<TextInput>,
     name: Entity<TextInput>,
     notes: Entity<TextInput>,
     query: Entity<TextInput>,
@@ -334,6 +335,24 @@ impl Gallery {
             }));
             input
         });
+        let host = cx.weak_entity();
+        let password = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Password", false, style(TEXT_SIZE));
+            input.on_submit = Some(Box::new(move |_, cx| {
+                let _ = host.update(cx, |host, cx| {
+                    let empty = host.password.read(cx).content.is_empty();
+                    host.note(
+                        if empty {
+                            "Enter a password"
+                        } else {
+                            "Password submitted"
+                        },
+                        cx,
+                    );
+                });
+            }));
+            input
+        });
         let notes = cx.new(|cx| {
             let mut input =
                 TextInput::new(cx, "Anything worth remembering...", true, style(TEXT_SIZE));
@@ -398,6 +417,7 @@ impl Gallery {
             steps: 0.5,
             takes: 24,
             sort_by: 1,
+            password,
             dialog_destination: 0,
             dialog_name: cx.new(|cx| TextInput::new(cx, "File name", false, style(TEXT_SIZE))),
             name,
@@ -1251,8 +1271,13 @@ impl Gallery {
                 column()
                     .child(labelled(
                         palette,
-                        "Project name",
+                        "Project name — right-click for editing",
                         text_field(&self.name, palette, window, cx),
+                    ))
+                    .child(labelled(
+                        palette,
+                        "Password — the eye inside the field reveals it",
+                        vampir::password_field(&self.password, palette, window, cx),
                     ))
                     .child(labelled(
                         palette,
@@ -2081,7 +2106,7 @@ fn app_menus() -> Vec<Menu> {
 // ---- main -------------------------------------------------------------------
 
 fn main() {
-    application().run(|cx: &mut App| {
+    vampir::run(application(), |cx: &mut App| {
         // The keys every application shares — Tab, Escape, text editing —
         // are the toolkit's to bind. The gallery's own come after: a later
         // binding wins, so an application that wanted Escape for something
