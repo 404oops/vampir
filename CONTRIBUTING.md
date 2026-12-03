@@ -4,7 +4,7 @@ Thanks for considering a contribution. Vampir is a small toolkit with a delibera
 
 ## Getting set up
 
-Use the current stable Rust toolchain. The core's locked dependencies require at least Rust 1.89; the gallery's Linux backend requires at least 1.92. On macOS you need Xcode's command line tools; on Linux you need the Wayland/X11/Vulkan headers GPUI itself wants.
+Use the current stable Rust toolchain. GPUI-CE 0.3 requires at least Rust 1.95, so the crate does too. On macOS you need Xcode's command line tools; on Linux you need the Wayland/X11/Vulkan headers GPUI itself wants.
 
 ```bash
 git clone https://github.com/404oops/vampir
@@ -49,6 +49,10 @@ The two files worth reading before anything else are `state.rs`, which is the wh
 Read [`docs/design.md`](docs/design.md) if your change is visible, and [`docs/writing-a-control.md`](docs/writing-a-control.md) if you are adding one. Between them they are the design the toolkit has to keep to stay coherent: what is raised and what is recessed, which patterns were tried and rejected, and what a control's shape is.
 
 These documents describe the decisions that keep the toolkit coherent. If a change needs to depart from them, explain the reason and the trade-off in the pull request, especially when it relates to the rejected patterns in the design guide.
+
+For app or gallery layout changes, follow [App recipes](docs/app-recipes.md) and verify the minimum and larger window sizes with short and overflowing content. State why the chosen controls and columns fit the task, and include persistent chrome only when it serves the app.
+
+Follow [Rust practices](docs/rust-practices.md) for implementation changes, especially work in render paths, data ownership and background processing. Performance claims need representative measurements and explicit limits.
 
 ## Checks and expectations
 
@@ -103,7 +107,7 @@ Bug reports are contributions. So is telling us that a doc page is wrong, or tha
 
 ## Releasing
 
-Set the version in `Cargo.toml`, commit, and push a matching tag: `git tag v0.2.0 && git push --tags`. The release workflow checks that the tag and the version agree, runs the full check suite, and publishes a GitHub release with generated notes.
+Set the version in `Cargo.toml`, commit, and push a matching tag: `git tag v0.4.2 && git push --tags`. The release workflow checks that the tag and the version agree, runs the full check suite, and publishes a GitHub release with generated notes.
 
 It then publishes to crates.io. That works because every dependency comes from the registry: `gpui` is [gpui-ce](https://github.com/gpui-ce/gpui-ce), the community edition of GPUI that is synced from Zed and released to crates.io, and the workflow refuses to publish if a `git =` dependency ever comes back. Authentication is crates.io Trusted Publishing — the repository and workflow are registered once on crates.io as a trusted publisher and no token lives in the repository.
 
