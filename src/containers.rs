@@ -1111,7 +1111,7 @@ pub fn collapsible<V: ControlHost>(
                         .size_full(),
                     ),
                 )
-                .child(SharedString::from(title.to_string()))
+                .child(SharedString::from(title))
                 // Last, so the ring paints over the chevron and the title. A
                 // disclosure has no fill of its own; the ring is the whole of
                 // how it shows it has the keyboard.
@@ -1413,7 +1413,7 @@ pub fn dialog<V: ControlHost>(
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child(SharedString::from(title.to_string())),
+                                .child(SharedString::from(title)),
                         )
                         .child(div().flex_1().overflow_hidden().child(body))
                         .child(div().flex().justify_end().gap(px(8.0)).children(footer)),

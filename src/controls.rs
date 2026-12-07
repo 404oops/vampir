@@ -261,20 +261,23 @@ fn build_button<V: ControlHost>(
     // The click and the key press are one action arriving two ways, and
     // must not become two implementations of it.
     let pressed = on_click.clone();
-    let activate = cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-        if keyboard::key(event) == Some(Key::Activate) {
-            cx.stop_propagation();
-            pressed(this, window, cx);
-            cx.notify();
-        }
-    });
     let ring: gpui::AnyElement = match focus {
-        Some(focus) => keyboard::ring_for(focus, CONTROL_RADIUS, palette)
-            .on_key_down(activate)
-            .into_any_element(),
-        None => keyboard::ring("ring", CONTROL_RADIUS, palette)
-            .on_key_down(activate)
-            .into_any_element(),
+        Some(focus) => keyboard::on_activate(
+            keyboard::ring_for(focus, CONTROL_RADIUS, palette),
+            cx,
+            move |this, window, cx| {
+                pressed(this, window, cx);
+            },
+        )
+        .into_any_element(),
+        None => keyboard::on_activate(
+            keyboard::ring("ring", CONTROL_RADIUS, palette),
+            cx,
+            move |this, window, cx| {
+                pressed(this, window, cx);
+            },
+        )
+        .into_any_element(),
     };
 
     div()
@@ -406,18 +409,11 @@ pub fn switch<V: ControlHost>(
                         .border_color(palette.field_border_strong),
                 )
                 .when(enabled, |el| {
-                    el.child(
-                        keyboard::ring("ring", SWITCH_TRACK_RADIUS, palette).on_key_down(
-                            ctx.cx
-                                .listener(move |this, event: &KeyDownEvent, window, cx| {
-                                    if keyboard::key(event) == Some(Key::Activate) {
-                                        cx.stop_propagation();
-                                        toggled(this, !checked, window, cx);
-                                        cx.notify();
-                                    }
-                                }),
-                        ),
-                    )
+                    el.child(keyboard::on_activate(
+                        keyboard::ring("ring", SWITCH_TRACK_RADIUS, palette),
+                        ctx.cx,
+                        move |this, window, cx| toggled(this, !checked, window, cx),
+                    ))
                 }),
         )
         .children(label.map(|label| {
@@ -507,17 +503,11 @@ pub fn spinbox<V: ControlHost>(
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         handler(this, window, cx);
                     }))
-                    .child(
-                        keyboard::ring("ring", STEP_BUTTON_RADIUS, palette).on_key_down(
-                            cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                                if keyboard::key(event) == Some(Key::Activate) {
-                                    cx.stop_propagation();
-                                    key_handler(this, window, cx);
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    )
+                    .child(keyboard::on_activate(
+                        keyboard::ring("ring", STEP_BUTTON_RADIUS, palette),
+                        cx,
+                        move |this, window, cx| key_handler(this, window, cx),
+                    ))
             })
             .child(glyph)
     };
@@ -547,27 +537,26 @@ pub fn spinbox<V: ControlHost>(
         // keystroke that matched a binding never reaches a raw key listener
         // in GPUI in any case.
         .when(enabled, |el| {
-            let step_down = key_step.clone();
-            let up_from = typed_from.clone();
-            let down_from = typed_from.clone();
-            el.on_action(
-                cx.listener(move |this, _: &crate::text_input::Up, window, cx| {
-                    let text = up_from.read(cx).shared_text();
-                    let next = spin_step(&text, value, 1, min, max);
+            let step_by = |delta: i32, from: Entity<TextInput>, commit: Commit<V>| {
+                move |this: &mut V, window: &mut Window, cx: &mut Context<V>| {
+                    let text = from.read(cx).shared_text();
+                    let next = spin_step(&text, value, delta, min, max);
                     if next != spin_step(&text, value, 0, min, max) {
-                        key_step(this, next, window, cx);
+                        commit(this, next, window, cx);
                         cx.notify();
                     }
+                }
+            };
+            let up = step_by(1, typed_from.clone(), key_step.clone());
+            let down = step_by(-1, typed_from.clone(), key_step);
+            el.on_action(
+                cx.listener(move |this, _: &crate::text_input::Up, window, cx| {
+                    up(this, window, cx);
                 }),
             )
             .on_action(
                 cx.listener(move |this, _: &crate::text_input::Down, window, cx| {
-                    let text = down_from.read(cx).shared_text();
-                    let next = spin_step(&text, value, -1, min, max);
-                    if next != spin_step(&text, value, 0, min, max) {
-                        step_down(this, next, window, cx);
-                        cx.notify();
-                    }
+                    down(this, window, cx);
                 }),
             )
             // Enter commits what was typed. Something that is not a number
@@ -685,25 +674,20 @@ fn field_accessory<V: ControlHost>(
         .hover(move |style| style.bg(palette.row_hover));
     if enabled {
         button = button
-            .child(
+            .child(keyboard::on_activate(
                 keyboard::ring(
                     Tag::new((name, input.entity_id(), "ring")).element_id(),
                     8.0,
                     palette,
-                )
-                .on_key_down(cx.listener(
-                    move |_host, event: &KeyDownEvent, window, cx| {
-                        if keyboard::key(event) == Some(Key::Activate) {
-                            cx.stop_propagation();
-                            key_input.update(cx, |input, cx| {
-                                window.focus(&input.focus_handle, cx);
-                                on_key(input, window, cx);
-                            });
-                            cx.notify();
-                        }
-                    },
-                )),
-            )
+                ),
+                cx,
+                move |_host, window, cx| {
+                    key_input.update(cx, |input, cx| {
+                        window.focus(&input.focus_handle, cx);
+                        on_key(input, window, cx);
+                    });
+                },
+            ))
             .on_click(cx.listener(move |_host, _event, window, cx| {
                 click_input.update(cx, |input, cx| {
                     window.focus(&input.focus_handle, cx);
@@ -996,20 +980,7 @@ pub fn combo<V: ControlHost>(
         .when_some(width, |el, w| el.w(px(w)).flex_none())
         .when(width.is_none(), |el| el.w_full())
         // Records where the button is, so the list can be laid over it.
-        .child(
-            canvas(
-                move |bounds, _window, cx| {
-                    if let Some(host) = weak.upgrade() {
-                        host.update(cx, |host, _cx| {
-                            host.control_state_mut().record_track(id, bounds);
-                        });
-                    }
-                },
-                |_bounds, _state, _window, _cx| {},
-            )
-            .absolute()
-            .size_full(),
-        )
+        .child(track_probe(id, weak))
         .child(
             div()
                 .id("toggle")
@@ -1401,18 +1372,18 @@ pub fn slider<V: ControlHost>(
         )
 }
 
-/// An invisible layer that records its own bounds into the control state as
-/// it paints. Every draggable track needs this: a drag reads positions
-/// against the track long after the pointer has left it.
-pub(crate) fn track_probe<V: ControlHost>(
-    id: ComboId,
+/// An invisible full-size layer that hands its painted bounds to `record`.
+/// Tracks, slots, groups and disclosures all need last frame's layout
+/// geometry in `ControlState`, so they share one probe implementation.
+fn bounds_probe<V: ControlHost>(
     weak: gpui::WeakEntity<V>,
+    record: impl Fn(&mut ControlState, gpui::Bounds<Pixels>) + 'static,
 ) -> impl IntoElement {
     canvas(
         move |bounds, _window, cx| {
             if let Some(host) = weak.upgrade() {
                 host.update(cx, |host, _cx| {
-                    host.control_state_mut().record_track(id, bounds);
+                    record(host.control_state_mut(), bounds);
                 });
             }
         },
@@ -1420,6 +1391,16 @@ pub(crate) fn track_probe<V: ControlHost>(
     )
     .absolute()
     .size_full()
+}
+
+/// An invisible layer that records its own bounds into the control state as
+/// it paints. Every draggable track needs this: a drag reads positions
+/// against the track long after the pointer has left it.
+pub(crate) fn track_probe<V: ControlHost>(
+    id: ComboId,
+    weak: gpui::WeakEntity<V>,
+) -> impl IntoElement {
+    bounds_probe(weak, move |state, bounds| state.record_track(id, bounds))
 }
 
 /// Ticks under a stepped track: one short mark per stop, the end ones
@@ -1481,7 +1462,7 @@ pub fn checkbox<V: ControlHost>(
         .items_center()
         .gap(px(7.0))
         .flex_none()
-        .when(!enabled, |el| el.opacity(0.5))
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
         .when(enabled, |el| {
             let clicked = on_toggle.clone();
             el.cursor_pointer()
@@ -1542,17 +1523,11 @@ pub fn checkbox<V: ControlHost>(
                 // Last, so it paints over the tick and the fill alike.
                 .when(enabled, |el| {
                     let toggled = on_toggle.clone();
-                    el.child(
-                        keyboard::ring("ring", 4.0, palette).on_key_down(cx.listener(
-                            move |this, event: &KeyDownEvent, window, cx| {
-                                if keyboard::key(event) == Some(Key::Activate) {
-                                    cx.stop_propagation();
-                                    toggled(this, !checked, window, cx);
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
+                    el.child(keyboard::on_activate(
+                        keyboard::ring("ring", 4.0, palette),
+                        cx,
+                        move |this, window, cx| toggled(this, !checked, window, cx),
+                    ))
                 }),
         )
         .children(label.map(|label| {
@@ -1572,6 +1547,17 @@ pub fn checkbox<V: ControlHost>(
 pub fn segmented<V: ControlHost>(
     id: &'static str,
     options: &[String],
+    selected: usize,
+    enabled: bool,
+    ctx: WidgetContext<'_, '_, '_, V>,
+    on_select: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    segmented_labels(id, options, selected, enabled, ctx, on_select)
+}
+
+pub(crate) fn segmented_labels<V: ControlHost, S: AsRef<str>>(
+    id: &'static str,
+    options: &[S],
     selected: usize,
     enabled: bool,
     ctx: WidgetContext<'_, '_, '_, V>,
@@ -1680,7 +1666,7 @@ pub fn segmented<V: ControlHost>(
                             cx.notify();
                         }))
                 })
-                .child(SharedString::from(option))
+                .child(SharedString::from(option.as_ref()))
                 .into_any_element(),
         );
     }
@@ -1698,7 +1684,7 @@ pub fn segmented<V: ControlHost>(
         .border_1()
         .border_color(palette.field_border)
         .shadow(lighting::recessed(dark))
-        .when(!enabled, |el| el.opacity(0.5))
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
         .child(group_probe(id, weak))
         // Under the labels, so they read through it.
         .when_some(pill, |el, (x, width)| {
@@ -1724,21 +1710,9 @@ fn slot_probe<V: ControlHost>(
     slot: usize,
     weak: gpui::WeakEntity<V>,
 ) -> impl IntoElement {
-    canvas(
-        move |bounds, _window, cx| {
-            if let Some(host) = weak.upgrade() {
-                host.update(cx, |host, _cx| {
-                    host.control_state_mut().record_slot(id, slot, bounds);
-                });
-            }
-        },
-        |_bounds, _state, _window, _cx| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .right_0()
-    .bottom_0()
+    bounds_probe(weak, move |state, bounds| {
+        state.record_slot(id, slot, bounds);
+    })
 }
 
 /// Remembers an element's bounds in [`ControlState::measured`] under `tag`,
@@ -1747,41 +1721,13 @@ pub(crate) fn measure_probe<V: ControlHost>(
     tag: Tag,
     weak: gpui::WeakEntity<V>,
 ) -> impl IntoElement {
-    canvas(
-        move |bounds, _window, cx| {
-            if let Some(host) = weak.upgrade() {
-                host.update(cx, |host, _cx| {
-                    host.control_state_mut().measure(tag, bounds);
-                });
-            }
-        },
-        |_bounds, _state, _window, _cx| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .right_0()
-    .bottom_0()
+    bounds_probe(weak, move |state, bounds| state.measure(tag, bounds))
 }
 
 /// Records a group's own bounds into `ControlState::group_bounds`; the
 /// options' bounds only mean something relative to these.
 fn group_probe<V: ControlHost>(id: ComboId, weak: gpui::WeakEntity<V>) -> impl IntoElement {
-    canvas(
-        move |bounds, _window, cx| {
-            if let Some(host) = weak.upgrade() {
-                host.update(cx, |host, _cx| {
-                    host.control_state_mut().record_group(id, bounds);
-                });
-            }
-        },
-        |_bounds, _state, _window, _cx| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .right_0()
-    .bottom_0()
+    bounds_probe(weak, move |state, bounds| state.record_group(id, bounds))
 }
 
 // ---- Icon button ------------------------------------------------------------
@@ -1835,7 +1781,7 @@ pub fn icon_button<V: ControlHost>(
         })
         .when(active, |el| el.shadow(lighting::recessed(dark)))
         .when(!active, |el| el.shadow(lighting::raised(dark)))
-        .when(!enabled, |el| el.opacity(0.5))
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
         .when(enabled, move |el| {
             let pressed = on_click.clone();
             el.cursor_pointer()
@@ -1844,17 +1790,11 @@ pub fn icon_button<V: ControlHost>(
                     on_click(this, window, cx);
                 }))
                 .relative()
-                .child(
-                    keyboard::ring("ring", CONTROL_RADIUS, palette).on_key_down(cx.listener(
-                        move |this, event: &KeyDownEvent, window, cx| {
-                            if keyboard::key(event) == Some(Key::Activate) {
-                                cx.stop_propagation();
-                                pressed(this, window, cx);
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )
+                .child(keyboard::on_activate(
+                    keyboard::ring("ring", CONTROL_RADIUS, palette),
+                    cx,
+                    move |this, window, cx| pressed(this, window, cx),
+                ))
         })
         .child(icon)
         .tooltip(label.into().tooltip(palette))
@@ -2106,7 +2046,7 @@ pub fn chip<V: ControlHost>(
         })
         .text_color(label_color)
         .whitespace_nowrap()
-        .when(!enabled, |el| el.opacity(0.5))
+        .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
         .when(enabled, move |el| {
             let pressed = on_click.clone();
             el.cursor_pointer()
@@ -2119,17 +2059,11 @@ pub fn chip<V: ControlHost>(
                 // Each chip is its own tab stop rather than the group being
                 // one: chips toggle independently, so they are a row of
                 // checkboxes wearing a different coat, not a single choice.
-                .child(
-                    keyboard::ring("ring", CONTROL_RADIUS, palette).on_key_down(cx.listener(
-                        move |this, event: &KeyDownEvent, window, cx| {
-                            if keyboard::key(event) == Some(Key::Activate) {
-                                cx.stop_propagation();
-                                pressed(this, window, cx);
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )
+                .child(keyboard::on_activate(
+                    keyboard::ring("ring", CONTROL_RADIUS, palette),
+                    cx,
+                    move |this, window, cx| pressed(this, window, cx),
+                ))
         })
         .child(text)
 }
@@ -2238,39 +2172,44 @@ pub fn radio_group<V: ControlHost>(
     // the dot it is drawn on would die with it after a single arrow press.
     let focus = view.control_state().focus(id, cx);
 
-    // Disabled choices are stepped over rather than landed on and refused.
-    // An arrow that appears to do nothing reads as a broken control.
-    let live: Vec<usize> = choices
-        .iter()
-        .enumerate()
-        .filter(|(_, choice)| choice.enabled)
-        .map(|(index, _)| index)
-        .collect();
     // A selected choice can become unavailable without changing the host's
     // value. Keep the remaining choices reachable from the keyboard.
     let keyboard_at = radio_tab_stop(choices, selected, enabled);
-    let here = live
-        .iter()
-        .position(|index| *index == selected)
-        .unwrap_or(0);
-    let mut arrows = (enabled && !live.is_empty()).then(|| {
-        let on_select = on_select.clone();
-        cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-            let Some(key) = keyboard::key(event) else {
-                return;
-            };
-            let moved = if key == Key::Activate {
-                Some(here)
-            } else {
-                keyboard::step(key, Orientation::Vertical, here, live.len())
-            };
-            if let Some(moved) = moved {
-                cx.stop_propagation();
-                on_select(this, live[moved], window, cx);
-                cx.notify();
+    // Disabled choices are stepped over rather than landed on and refused.
+    // An arrow that appears to do nothing reads as a broken control.
+    let mut arrows = enabled
+        .then(|| {
+            let live: Vec<usize> = choices
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| choice.enabled)
+                .map(|(index, _)| index)
+                .collect();
+            if live.is_empty() {
+                return None;
             }
+            let here = live
+                .iter()
+                .position(|index| *index == selected)
+                .unwrap_or(0);
+            let on_select = on_select.clone();
+            Some(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let Some(key) = keyboard::key(event) else {
+                    return;
+                };
+                let moved = if key == Key::Activate {
+                    Some(here)
+                } else {
+                    keyboard::step(key, Orientation::Vertical, here, live.len())
+                };
+                if let Some(moved) = moved {
+                    cx.stop_propagation();
+                    on_select(this, live[moved], window, cx);
+                    cx.notify();
+                }
+            }))
         })
-    });
+        .flatten();
 
     let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(choices.len());
     for (index, choice) in choices.iter().enumerate() {
@@ -2388,11 +2327,10 @@ pub fn search_field<V: ControlHost>(
     window: &Window,
     cx: &mut Context<V>,
 ) -> impl IntoElement {
-    input.update(cx, |input, _cx| {
-        input.restyle(palette);
-    });
-    let has_text = !input.read(cx).content.is_empty();
-    let enabled = !input.read(cx).disabled;
+    let (has_text, enabled) = {
+        let input = input.read(cx);
+        (!input.content.is_empty(), !input.disabled)
+    };
     let glyph: gpui::Hsla = crate::color::to_hsla(palette.text_secondary);
     let magnifier = div()
         .absolute()

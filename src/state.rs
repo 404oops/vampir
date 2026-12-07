@@ -401,7 +401,7 @@ pub struct OpenMenu {
     /// Optional element the menu hangs beneath instead, for a menu button.
     pub under: Option<Bounds<Pixels>>,
     /// What was clicked, in whatever form the host wants it back: a row id,
-    /// a file path, a row id. The menu never looks inside it.
+    /// a file path, an item key. The menu never looks inside it.
     pub target: SharedString,
     pub opened_at: Instant,
     /// Which row the keyboard is on, counting only the rows that can be
@@ -1363,10 +1363,17 @@ impl ControlState {
     /// is what lets a row that leaves a list and comes back be new again,
     /// what keeps the table the size of the screen, and why a host that
     /// skips calling this leaks nothing worse than a few stale entries.
+    pub(crate) fn current_frame(&self) -> u32 {
+        self.frame.get()
+    }
+
     pub fn animating(&self) -> bool {
         let frame = self.frame.get();
         self.frame.set(frame.wrapping_add(1));
         self.color_pads.borrow_mut().retain_recent(frame);
+        self.command_rows
+            .borrow_mut()
+            .retain(|entry| entry.is_recent(frame));
         let now = self.now();
         let mut running = false;
         let mut records = self.records.borrow_mut();
@@ -1707,18 +1714,7 @@ impl ControlState {
         anchor: Point<Pixels>,
         target: impl Into<SharedString>,
     ) {
-        self.close_combo();
-        self.menu = Some(OpenMenu {
-            id,
-            anchor,
-            under: None,
-            target: target.into(),
-            opened_at: Instant::now(),
-            highlight: None,
-            levels: Vec::new(),
-            level_changed_at: None,
-        });
-        self.menu_scroll(id).set_offset(Point::default());
+        self.open_menu_at(id, anchor, None, target.into());
     }
 
     /// Opens a menu hanging beneath an element rather than at the pointer,
@@ -1729,12 +1725,22 @@ impl ControlState {
         under: Bounds<Pixels>,
         target: impl Into<SharedString>,
     ) {
+        self.open_menu_at(id, under.origin, Some(under), target.into());
+    }
+
+    fn open_menu_at(
+        &mut self,
+        id: ComboId,
+        anchor: Point<Pixels>,
+        under: Option<Bounds<Pixels>>,
+        target: SharedString,
+    ) {
         self.close_combo();
         self.menu = Some(OpenMenu {
             id,
-            anchor: under.origin,
-            under: Some(under),
-            target: target.into(),
+            anchor,
+            under,
+            target,
             opened_at: Instant::now(),
             highlight: None,
             levels: Vec::new(),

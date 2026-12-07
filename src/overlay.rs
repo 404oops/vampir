@@ -78,7 +78,7 @@ impl Hint {
 
 impl From<&str> for Hint {
     fn from(text: &str) -> Self {
-        Hint::new(text.to_string())
+        Hint::new(SharedString::from(text))
     }
 }
 
@@ -528,12 +528,20 @@ pub(crate) fn command_results(query: &str, commands: &[Command]) -> Vec<SearchRe
         .collect()
 }
 
-/// One list's filtered rows, kept until its query or its commands change.
+/// One list's filtered rows, kept while the list stays rendered and until
+/// its query or its commands change.
 pub(crate) struct CommandRowCache {
     id: &'static str,
     query: SharedString,
     fingerprint: u64,
+    touched: u32,
     rows: Rc<[SearchResult]>,
+}
+
+impl CommandRowCache {
+    pub(crate) fn is_recent(&self, frame: u32) -> bool {
+        frame.wrapping_sub(self.touched) <= 1
+    }
 }
 
 fn command_fingerprint(commands: &[Command]) -> u64 {
@@ -557,10 +565,12 @@ pub(crate) fn cached_command_results(
     query: &SharedString,
     commands: &[Command],
 ) -> Rc<[SearchResult]> {
+    let frame = state.current_frame();
     let fingerprint = command_fingerprint(commands);
     let mut cache = state.command_rows.borrow_mut();
     if let Some(index) = cache.iter().position(|entry| entry.id == id) {
         let entry = &mut cache[index];
+        entry.touched = frame;
         if entry.query == *query && entry.fingerprint == fingerprint {
             return entry.rows.clone();
         }
@@ -575,6 +585,7 @@ pub(crate) fn cached_command_results(
         id,
         query: query.clone(),
         fingerprint,
+        touched: frame,
         rows: rows.clone(),
     });
     rows
@@ -1147,37 +1158,18 @@ pub fn search_list<V: ControlHost>(
     let text = query.read(ctx.cx).shared_text();
     let matches = cached_command_results(ctx.view.control_state(), id, &text, items);
     if search_list_windows(matches.len()) {
-        let list = result_list(
-            id,
-            &text,
-            "",
-            &matches,
-            INLINE_RESULT_MAX_HEIGHT,
-            ctx.reborrow(),
-            on_activate.clone(),
-        );
-        let state = ctx.view.control_state();
-        let cx: &mut Context<V> = &mut *ctx.cx;
-        let element = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(search_field(id, query, palette, window, cx))
-            .child(result_viewport(
+        return scrolling_search_list(
+            ScrollingSearch {
                 id,
-                list.elements,
-                &list.navigation,
-                "No matching commands",
-                (Palette::transparent(), Palette::transparent()),
-                palette,
-                state,
-            ));
-        return list_keys(
-            element,
-            id,
-            list.ids,
-            Some(list.navigation),
-            cx,
+                query,
+                text: &text,
+                emphasis: "",
+                results: &matches,
+                empty_message: "No matching commands",
+                fades: (Palette::transparent(), Palette::transparent()),
+            },
+            ctx,
+            window,
             on_activate,
         );
     }
@@ -1227,18 +1219,49 @@ pub fn ranked_search_list<V: ControlHost>(
     results: &[SearchResult],
     start: Rgba,
     end: Rgba,
-    mut ctx: WidgetContext<'_, '_, '_, V>,
+    ctx: WidgetContext<'_, '_, '_, V>,
     window: &Window,
     on_activate: impl Fn(&mut V, SharedString, &mut Window, &mut Context<V>) + 'static,
 ) -> Div {
-    let palette = ctx.palette;
     let text = query.read(ctx.cx).shared_text();
-    let on_activate: Activate<V> = Rc::new(on_activate);
+    scrolling_search_list(
+        ScrollingSearch {
+            id,
+            query,
+            text: &text,
+            emphasis: &text,
+            results,
+            empty_message: "No results",
+            fades: (start, end),
+        },
+        ctx,
+        window,
+        Rc::new(on_activate),
+    )
+}
+
+struct ScrollingSearch<'a> {
+    id: &'static str,
+    query: &'a Entity<TextInput>,
+    text: &'a str,
+    emphasis: &'a str,
+    results: &'a [SearchResult],
+    empty_message: &'static str,
+    fades: (Rgba, Rgba),
+}
+
+fn scrolling_search_list<V: ControlHost>(
+    spec: ScrollingSearch<'_>,
+    mut ctx: WidgetContext<'_, '_, '_, V>,
+    window: &Window,
+    on_activate: Activate<V>,
+) -> Div {
+    let palette = ctx.palette;
     let list = result_list(
-        id,
-        &text,
-        &text,
-        results,
+        spec.id,
+        spec.text,
+        spec.emphasis,
+        spec.results,
         INLINE_RESULT_MAX_HEIGHT,
         ctx.reborrow(),
         on_activate.clone(),
@@ -1249,19 +1272,19 @@ pub fn ranked_search_list<V: ControlHost>(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(search_field(id, query, palette, window, cx))
+        .child(search_field(spec.id, spec.query, palette, window, cx))
         .child(result_viewport(
-            id,
+            spec.id,
             list.elements,
             &list.navigation,
-            "No results",
-            (start, end),
+            spec.empty_message,
+            spec.fades,
             palette,
             state,
         ));
     list_keys(
         element,
-        id,
+        spec.id,
         list.ids,
         Some(list.navigation),
         cx,
@@ -2231,6 +2254,24 @@ mod tests {
             ),
             Some(2)
         );
+    }
+
+    #[test]
+    fn command_row_cache_reuses_while_drawn_and_retires_once_closed() {
+        let state = ControlState::new();
+        let commands = vec![Command::new("open", "Open File")];
+        let query = SharedString::from("open");
+        let first = cached_command_results(&state, "palette", &query, &commands);
+        assert!(Rc::ptr_eq(
+            &first,
+            &cached_command_results(&state, "palette", &query, &commands)
+        ));
+        state.animating();
+        assert_eq!(state.command_rows.borrow().len(), 1);
+        state.animating();
+        assert_eq!(state.command_rows.borrow().len(), 1);
+        state.animating();
+        assert!(state.command_rows.borrow().is_empty());
     }
 }
 
