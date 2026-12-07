@@ -1514,7 +1514,14 @@ impl TextElement {
             .as_ref()
             .filter(|shaped| shaped.key == key)
             .map(|shaped| shaped.layout.clone());
-        self.input.update(cx, |input, _| input.mask = mask);
+        let mask_changed = match (&input.mask, &mask) {
+            (None, None) => false,
+            (Some(old), Some(new)) => !Rc::ptr_eq(old, new),
+            _ => true,
+        };
+        if mask_changed {
+            self.input.update(cx, |input, _| input.mask = mask);
+        }
         if let Some(layout) = cached {
             return (Some(layout), window.line_height());
         }

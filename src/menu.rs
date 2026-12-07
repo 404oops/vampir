@@ -1271,27 +1271,14 @@ pub fn menu_button<V: ControlHost>(
         .text_size(px(12.5))
         .text_color(palette.text_primary)
         .whitespace_nowrap()
-        .when(!enabled, |el| el.opacity(0.5))
+        .when(!enabled, |el| el.opacity(crate::controls::DISABLED_OPACITY))
         .when(enabled, |el| {
             el.cursor_pointer()
                 .hover(move |style| style.bg(lighting::lit(fill, 0.09)))
         })
-        .child(
-            // Records the button's bounds so the menu can hang from them.
-            canvas(
-                move |bounds, _window, cx| {
-                    if let Some(host) = weak.upgrade() {
-                        host.update(cx, |host, _cx| {
-                            host.control_state_mut().record_track(id, bounds);
-                        });
-                    }
-                },
-                |_bounds, _state, _window, _cx| {},
-            )
-            .absolute()
-            .size_full(),
-        )
-        .child(SharedString::from(label.to_string()))
+        // Records the button's bounds so the menu can hang from them.
+        .child(crate::controls::track_probe(id, weak))
+        .child(SharedString::from(label))
         .child(
             div().w(px(9.0)).h(px(9.0)).flex_none().child(
                 canvas(
