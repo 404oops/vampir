@@ -107,7 +107,7 @@ Bug reports are contributions. So is telling us that a doc page is wrong, or tha
 
 ## Releasing
 
-Set the version in `Cargo.toml`, commit, and push a matching tag: `git tag v0.4.2 && git push --tags`. The release workflow checks that the tag and the version agree, runs the full check suite, and publishes a GitHub release with generated notes.
+Set the version in `Cargo.toml`, commit, and push a matching tag: `git tag v0.4.3 && git push --tags`. The release workflow checks that the tag and the version agree, runs the full check suite, and publishes a GitHub release with generated notes.
 
 It then publishes to crates.io. That works because every dependency comes from the registry: `gpui` is [gpui-ce](https://github.com/gpui-ce/gpui-ce), the community edition of GPUI that is synced from Zed and released to crates.io, and the workflow refuses to publish if a `git =` dependency ever comes back. Authentication is crates.io Trusted Publishing — the repository and workflow are registered once on crates.io as a trusted publisher and no token lives in the repository.
 
