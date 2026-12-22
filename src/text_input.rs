@@ -22,9 +22,9 @@ use std::{
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, SharedString,
-    Style, Task, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, point, prelude::*,
-    px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollHandle,
+    SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
+    point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -229,6 +229,9 @@ pub struct TextInput {
     is_selecting: bool,
     // Horizontal scroll keeping the caret visible in single-line fields.
     scroll_offset: Pixels,
+    // Vertical scroll handle used by `text_area` so nested wheel gestures stay
+    // inside the area while it has room to scroll.
+    pub(crate) scroll_handle: ScrollHandle,
     // Caret blinking: the epoch resets on focus, movement and edits, so the
     // caret is solid while someone is typing and breathes when they stop.
     caret_epoch: Instant,
@@ -319,6 +322,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             scroll_offset: px(0.0),
+            scroll_handle: ScrollHandle::new(),
             caret_epoch: Instant::now(),
             caret_marker: None,
             caret_painted: false,

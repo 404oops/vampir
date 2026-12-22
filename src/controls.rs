@@ -20,7 +20,7 @@ use crate::lighting;
 use crate::menu::VIEWPORT_MARGIN;
 use crate::overlay::Hint;
 use crate::palette::Palette;
-use crate::scroll::{SCROLLBAR_THICKNESS, ScrollAxis, ScrollDrag, THUMB_THICKNESS};
+use crate::scroll::{SCROLLBAR_THICKNESS, ScrollAxis, ScrollDrag, THUMB_THICKNESS, contain_scroll};
 use crate::state::{ComboId, ControlHost, ControlState, MOVE, SWITCH_SLIDE, Tag, TrackAxis};
 use crate::text_input::TextInput;
 
@@ -815,44 +815,49 @@ pub fn text_area<V: ControlHost>(
         input.disabled = !enabled;
     });
     let focused = input.read(cx).focus_handle.is_focused(window);
+    let scroll = input.read(cx).scroll_handle.clone();
     let click_input = input.clone();
-    div()
-        .id(("text-area", input.entity_id()))
-        .when_some(height, |el, h| el.h(px(h)))
-        .when(height.is_none(), |el| {
-            el.flex_1().min_h(px(TEXT_AREA_MIN_H))
-        })
-        .line_height(px(TEXT_AREA_LINE_HEIGHT))
-        .w_full()
-        .px(px(TEXT_AREA_PAD_H))
-        .py(px(TEXT_AREA_PAD_V))
-        .rounded(px(CONTROL_RADIUS))
-        .bg(palette.area_surface)
-        .border_1()
-        .border_color(if focused {
-            palette.accent
-        } else {
-            palette.area_border
-        })
-        .shadow(well_shadows(&palette, focused))
-        .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
-        .overflow_y_scroll()
-        // A sideways gesture must not scroll this. GPUI maps an x-delta onto
-        // y for a container that only scrolls vertically, so without this a
-        // horizontal trackpad swipe scrolls the text area up and down.
-        .restrict_scroll_to_axis()
-        .when(enabled, |el| {
-            el.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
-                    click_input.update(cx, |input, cx| {
-                        input.handle_chrome_mouse_down(event, window, cx)
-                    });
-                }),
-            )
-        })
-        .on_mouse_down(MouseButton::Right, crate::text_input::context_click(input))
-        .child(input.clone())
+    contain_scroll(
+        div()
+            .id(("text-area", input.entity_id()))
+            .when_some(height, |el, h| el.h(px(h)))
+            .when(height.is_none(), |el| {
+                el.flex_1().min_h(px(TEXT_AREA_MIN_H))
+            })
+            .line_height(px(TEXT_AREA_LINE_HEIGHT))
+            .w_full()
+            .px(px(TEXT_AREA_PAD_H))
+            .py(px(TEXT_AREA_PAD_V))
+            .rounded(px(CONTROL_RADIUS))
+            .bg(palette.area_surface)
+            .border_1()
+            .border_color(if focused {
+                palette.accent
+            } else {
+                palette.area_border
+            })
+            .shadow(well_shadows(&palette, focused))
+            .when(!enabled, |el| el.opacity(DISABLED_OPACITY))
+            .overflow_y_scroll()
+            // A sideways gesture must not scroll this. GPUI maps an x-delta onto
+            // y for a container that only scrolls vertically, so without this a
+            // horizontal trackpad swipe scrolls the text area up and down.
+            .restrict_scroll_to_axis(),
+        &scroll,
+        ScrollAxis::Vertical,
+    )
+    .when(enabled, |el| {
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_host, event: &MouseDownEvent, window, cx| {
+                click_input.update(cx, |input, cx| {
+                    input.handle_chrome_mouse_down(event, window, cx)
+                });
+            }),
+        )
+    })
+    .on_mouse_down(MouseButton::Right, crate::text_input::context_click(input))
+    .child(input.clone())
 }
 
 // ---- Pop-up menu ------------------------------------------------------------

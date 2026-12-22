@@ -103,7 +103,9 @@ pub use overlay::{
     rank_results, ranked_command_palette, ranked_search_list, search_list,
 };
 pub use palette::{DEFAULT_SATURATION, MAX_SATURATION, Palette};
-pub use scroll::{SCROLL_FADE, ScrollAxis, ScrollDrag, apply_scroll_drag, scroll_fades};
+pub use scroll::{
+    SCROLL_FADE, ScrollAxis, ScrollDrag, apply_scroll_drag, contain_scroll, scroll_fades,
+};
 pub use selection::{ListSelection, SelectionIntent, selectable_list};
 pub use shortcut::{Chord, display, display_keystroke, shortcut_recorder};
 pub use state::{

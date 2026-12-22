@@ -1376,37 +1376,40 @@ fn result_viewport(
     div()
         .relative()
         .child(
-            div()
-                .id(Tag::new((id, "list")).element_id())
-                .max_h(px(navigation.max_height))
-                .flex()
-                .flex_col()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&navigation.scroll)
-                .child(
+            crate::scroll::contain_scroll(
+                div()
+                    .id(Tag::new((id, "list")).element_id())
+                    .max_h(px(navigation.max_height))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis(),
+                &navigation.scroll,
+                crate::scroll::ScrollAxis::Vertical,
+            )
+            .child(
+                div()
+                    .relative()
+                    // A flex child otherwise shrinks to the viewport,
+                    // leaving the scroll handle with no distance to move.
+                    .flex_none()
+                    .w_full()
+                    .h(px(navigation.content_height()))
+                    .children(rows),
+            )
+            .when(empty, |el| {
+                el.child(
                     div()
-                        .relative()
-                        // A flex child otherwise shrinks to the viewport,
-                        // leaving the scroll handle with no distance to move.
-                        .flex_none()
-                        .w_full()
-                        .h(px(navigation.content_height()))
-                        .children(rows),
+                        .h(px(COMMAND_ROW_HEIGHT))
+                        .px(px(ROW_INSET))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(palette.text_secondary)
+                        .child(empty_message),
                 )
-                .when(empty, |el| {
-                    el.child(
-                        div()
-                            .h(px(COMMAND_ROW_HEIGHT))
-                            .px(px(ROW_INSET))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(palette.text_secondary)
-                            .child(empty_message),
-                    )
-                }),
+            }),
         )
         // A long list fades at the edge that has more past it, rather than
         // slicing a row in half.

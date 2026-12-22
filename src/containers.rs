@@ -6,14 +6,13 @@
 //! container renders whatever the host puts inside it, so each one takes
 //! elements and returns a bigger element.
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, DispatchPhase, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, PathBuilder, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
-    Window, canvas, deferred, div, point, prelude::*, px,
+    AnyElement, Context, Div, ElementId, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, PathBuilder, Rgba, ScrollHandle, SharedString, Window, canvas, deferred, div,
+    point, prelude::*, px,
 };
 
 use crate::controls::{
@@ -22,7 +21,7 @@ use crate::controls::{
 use crate::keyboard::{self, Dismiss, Key, Orientation};
 use crate::lighting;
 use crate::palette::Palette;
-use crate::scroll::{SCROLL_FADE, ScrollAxis, scroll_fades};
+use crate::scroll::{SCROLL_FADE, ScrollAxis, contain_scroll, scroll_fades};
 use crate::state::{
     ComboId, ControlHost, ControlState, MOVE, SWITCH_SLIDE, TabDrag, Tag, TrackAxis,
 };
@@ -563,40 +562,21 @@ pub fn tab_bar_layout<V: ControlHost>(
                 .into_any_element(),
         );
     }
-    // Where the strip stood when a wheel event reached it, before it moved.
-    // GPUI never stops a wheel event, so without this a strip inside a
-    // scrolling page scrolls the page under it too. Listeners bubble in the
-    // reverse of the order they were painted in, and an element registers
-    // its own before its children paint: this probe, inside the strip,
-    // hears the event first, then the strip scrolls, then the strip's
-    // `on_scroll_wheel` compares the two and stops the event only if the
-    // strip moved. At either end it lets the event go to the page.
-    let wheel_from: Rc<Cell<Option<f32>>> = Rc::default();
-    let well_probe = {
-        let scroll = scroll.clone();
-        let wheel_from = wheel_from.clone();
-        canvas(
-            move |bounds, _window, cx| {
-                if let Some(host) = weak.upgrade() {
-                    host.update(cx, |host, _cx| {
-                        host.control_state_mut().record_group(id, bounds);
-                    });
-                }
-            },
-            move |_bounds, _state, window, _cx| {
-                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _window, _cx| {
-                    if phase == DispatchPhase::Bubble {
-                        wheel_from.set(Some(scroll_along(&scroll, vertical)));
-                    }
+    let well_probe = canvas(
+        move |bounds, _window, cx| {
+            if let Some(host) = weak.upgrade() {
+                host.update(cx, |host, _cx| {
+                    host.control_state_mut().record_group(id, bounds);
                 });
-            },
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-    };
+            }
+        },
+        |_bounds, _state, _window, _cx| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .right_0()
+    .bottom_0();
 
     let axis = if vertical {
         ScrollAxis::Vertical
@@ -647,83 +627,75 @@ pub fn tab_bar_layout<V: ControlHost>(
         .when(vertical || uniform_width.is_some(), |el| el.w_full())
         .when(vertical, |el| el.h_full().min_h(px(0.0)).flex_col())
         .child(
-            div()
-                .id(id)
-                .flex()
-                .flex_grow(1.0)
-                .min_w(px(0.0))
-                .when(vertical, |el| {
-                    el.min_h(px(0.0))
-                        .flex_col()
-                        .overflow_y_scroll()
-                        // Without this a sideways trackpad swipe scrolls
-                        // the rail: GPUI maps an x-delta onto y for a
-                        // container that only scrolls one way.
-                        .restrict_scroll_to_axis()
-                })
-                // Left unrestricted on purpose: the same mapping is what
-                // turns a plain mouse wheel's vertical delta into sideways
-                // scrolling, and a strip of tabs has nothing else to
-                // scroll.
-                .when(!vertical, |el| el.overflow_x_scroll())
-                .track_scroll(&scroll)
-                .on_scroll_wheel({
-                    let scroll = scroll.clone();
-                    move |_event, _window, cx| {
-                        let max = max_scroll_along(&scroll, vertical);
-                        if let Some(from) = wheel_from.take()
-                            && wheel_moved(from, scroll_along(&scroll, vertical), max)
-                        {
-                            cx.stop_propagation();
-                        }
-                    }
-                })
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        // The well must keep its content height. If it
-                        // stretches to the viewport's height, GPUI measures
-                        // no overflow and the wheel event goes to the page
-                        // behind the rail.
-                        .when(vertical, |el| el.w_full().flex_col().flex_none())
-                        .when(!vertical, |el| el.items_center())
-                        .gap(px(TAB_GAP))
-                        .p(px(TAB_PAD))
-                        .rounded(px(CONTROL_RADIUS))
-                        .bg(palette.field_surface)
-                        .border_1()
-                        .border_color(palette.field_border)
-                        .shadow(lighting::recessed(dark))
-                        // Where the well is, for a held tab to know where
-                        // its slot is on screen.
-                        .child(well_probe)
-                        // Under the tabs, so the active label reads through it.
-                        .when_some(pill, |el, (pos, size)| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .when(vertical, |el| {
-                                        el.top(px(pos))
-                                            .left(px(TAB_PAD))
-                                            .right(px(TAB_PAD))
-                                            .h(px(size))
-                                    })
-                                    .when(!vertical, |el| {
-                                        el.top(px(TAB_PAD))
-                                            .left(px(pos))
-                                            .w(px(size))
-                                            .h(px(TAB_HEIGHT))
-                                    })
-                                    .rounded(px(CONTROL_RADIUS))
-                                    .bg(lighting::lit(palette.control_fill, 0.08))
-                                    .shadow(lighting::raised(dark)),
-                            )
-                        })
-                        .children(rendered)
-                        // Last, so the tab in hand paints over every other.
-                        .children(floating),
-                ),
+            contain_scroll(
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_grow(1.0)
+                    .min_w(px(0.0))
+                    .when(vertical, |el| {
+                        el.min_h(px(0.0))
+                            .flex_col()
+                            .overflow_y_scroll()
+                            // Without this a sideways trackpad swipe scrolls
+                            // the rail: GPUI maps an x-delta onto y for a
+                            // container that only scrolls one way.
+                            .restrict_scroll_to_axis()
+                    })
+                    // Left unrestricted on purpose: the same mapping is what
+                    // turns a plain mouse wheel's vertical delta into sideways
+                    // scrolling, and a strip of tabs has nothing else to
+                    // scroll.
+                    .when(!vertical, |el| el.overflow_x_scroll()),
+                &scroll,
+                axis,
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    // The well must keep its content height. If it
+                    // stretches to the viewport's height, GPUI measures
+                    // no overflow and the wheel event goes to the page
+                    // behind the rail.
+                    .when(vertical, |el| el.w_full().flex_col().flex_none())
+                    .when(!vertical, |el| el.items_center())
+                    .gap(px(TAB_GAP))
+                    .p(px(TAB_PAD))
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(palette.field_surface)
+                    .border_1()
+                    .border_color(palette.field_border)
+                    .shadow(lighting::recessed(dark))
+                    // Where the well is, for a held tab to know where
+                    // its slot is on screen.
+                    .child(well_probe)
+                    // Under the tabs, so the active label reads through it.
+                    .when_some(pill, |el, (pos, size)| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .when(vertical, |el| {
+                                    el.top(px(pos))
+                                        .left(px(TAB_PAD))
+                                        .right(px(TAB_PAD))
+                                        .h(px(size))
+                                })
+                                .when(!vertical, |el| {
+                                    el.top(px(TAB_PAD))
+                                        .left(px(pos))
+                                        .w(px(size))
+                                        .h(px(TAB_HEIGHT))
+                                })
+                                .rounded(px(CONTROL_RADIUS))
+                                .bg(lighting::lit(palette.control_fill, 0.08))
+                                .shadow(lighting::raised(dark)),
+                        )
+                    })
+                    .children(rendered)
+                    // Last, so the tab in hand paints over every other.
+                    .children(floating),
+            ),
         )
         .child(fades)
         .when_some(empty_focus, |el, (focus, root)| {
@@ -811,25 +783,6 @@ fn track_axis(vertical: bool) -> TrackAxis {
     } else {
         TrackAxis::Horizontal
     }
-}
-
-fn scroll_along(scroll: &ScrollHandle, vertical: bool) -> f32 {
-    let offset = scroll.offset();
-    f32::from(if vertical { offset.y } else { offset.x })
-}
-
-fn max_scroll_along(scroll: &ScrollHandle, vertical: bool) -> f32 {
-    let max = scroll.max_offset();
-    f32::from(if vertical { max.y } else { max.x })
-}
-
-/// Whether a wheel event moved a strip whose offset went from `from` to
-/// `to`. GPUI adds the delta first and clamps at the next layout, so both
-/// can be past an end; clamped alike, a strip already at the end has not
-/// moved, and the event belongs to whatever scrolls behind it.
-fn wheel_moved(from: f32, to: f32, max: f32) -> bool {
-    let clamp = |offset: f32| offset.clamp(-max.max(0.0), 0.0);
-    (clamp(from) - clamp(to)).abs() > 0.01
 }
 
 fn tab_places(sizes: &[f32], order: &[usize], gap: f32) -> Vec<f32> {
@@ -1581,19 +1534,22 @@ pub fn scroll_area<V: ControlHost>(
         .relative()
         .overflow_hidden()
         .child(
-            div()
-                .id(id)
-                .size_full()
-                .flex()
-                .flex_col()
-                .when(axis == ScrollAxis::Vertical, |el| el.overflow_y_scroll())
-                .when(axis == ScrollAxis::Horizontal, |el| el.overflow_x_scroll())
-                // Without this a sideways trackpad swipe scrolls a vertical
-                // area: GPUI maps an x-delta onto y for a container that only
-                // scrolls one way.
-                .restrict_scroll_to_axis()
-                .track_scroll(handle)
-                .child(content),
+            contain_scroll(
+                div()
+                    .id(id)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .when(axis == ScrollAxis::Vertical, |el| el.overflow_y_scroll())
+                    .when(axis == ScrollAxis::Horizontal, |el| el.overflow_x_scroll())
+                    // Without this a sideways trackpad swipe scrolls a vertical
+                    // area: GPUI maps an x-delta onto y for a container that only
+                    // scrolls one way.
+                    .restrict_scroll_to_axis(),
+                handle,
+                axis,
+            )
+            .child(content),
         )
         .children(scroll_fades(ctx.state(), id, handle, axis, start, end))
         .child(scrollbar(id, handle, axis, ctx))
@@ -1638,7 +1594,6 @@ mod layout_tests {
     use super::{
         ButtonVariant, TAB_HEIGHT, TAB_INSET, TabBarLayout, dialog_default, moved_selection,
         reorder, reveal_delta, reveal_scroll, tab_content_len, tab_places, tab_scroll_kind,
-        wheel_moved,
     };
     use crate::keyboard::Orientation;
     use crate::scroll::SCROLL_FADE;
@@ -1817,26 +1772,6 @@ mod layout_tests {
         assert_eq!(reveal_delta(20.0, 120.0, 40.0, 100.0), 0.0);
         assert_eq!(reveal_delta(20.0, 120.0, 8.0, 68.0), 12.0);
         assert_eq!(reveal_delta(20.0, 120.0, 75.0, 146.0), -26.0);
-    }
-
-    /// A strip keeps the wheel while it moves and hands it on at its ends,
-    /// so the page behind scrolls once the strip has nowhere left to go.
-    #[test]
-    fn a_strip_keeps_the_wheel_only_while_it_moves() {
-        let max = 300.0;
-        assert!(wheel_moved(-100.0, -140.0, max), "mid-strip");
-        assert!(wheel_moved(-290.0, -330.0, max), "arriving at the end");
-        assert!(!wheel_moved(-300.0, -340.0, max), "already at the end");
-        assert!(
-            !wheel_moved(-340.0, -380.0, max),
-            "a second event before the strip is clamped"
-        );
-        assert!(!wheel_moved(0.0, 40.0, max), "already at the start");
-        assert!(wheel_moved(-300.0, -260.0, max), "back from the end");
-        assert!(
-            !wheel_moved(0.0, -40.0, 0.0),
-            "a strip that fits never moves"
-        );
     }
 
     /// A tab longer than the view lines up its start from either side,

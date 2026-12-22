@@ -14,7 +14,7 @@ use gpui::{
 use crate::controls::{WidgetContext, scrollbar};
 use crate::keyboard::{self, Dismiss, Key};
 use crate::lighting;
-use crate::scroll::{ScrollAxis, scroll_fades};
+use crate::scroll::{ScrollAxis, contain_scroll, scroll_fades};
 use crate::state::{ComboId, ControlHost, SWITCH_SLIDE, Tag};
 
 /// A list gesture, with the item identity rather than its changing position.
@@ -123,15 +123,18 @@ pub fn selectable_list<V: ControlHost, E: IntoElement>(
         ctx.state().focus_root(window, ctx.cx);
     }
     let mut rows = rows.into_iter();
-    let mut list = div()
-        .id(Tag::new((id, "selection-scroll")).element_id())
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .overflow_y_scroll()
-        .restrict_scroll_to_axis()
-        .track_scroll(&scroll);
+    let mut list = contain_scroll(
+        div()
+            .id(Tag::new((id, "selection-scroll")).element_id())
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis(),
+        &scroll,
+        ScrollAxis::Vertical,
+    );
     let mut rendered = 0;
     for (index, content) in rows.by_ref().take(order.len()).enumerate() {
         rendered += 1;
