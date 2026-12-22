@@ -215,7 +215,6 @@ pub fn tree_row<V: ControlHost>(
     let click_focus = focus.clone();
     let row_id = row.id.clone();
     let toggle_id = row.id.clone();
-    let key_id = row.id.clone();
     let expanded = row.expanded;
     // Everything a row does to itself is keyed by the row's own id rather
     // than its index: opening a branch above it shifts every index below,
@@ -237,60 +236,60 @@ pub fn tree_row<V: ControlHost>(
         state.tween(key("shown"), 1.0, SWITCH_SLIDE)
     };
     let on_select = Rc::new(on_select);
-    let key_select = on_select.clone();
     let on_toggle = Rc::new(on_toggle);
-    let key_toggle = on_toggle.clone();
     let dbl_toggle = on_toggle.clone();
-    // The moves this row can make, worked out now while the whole flattened
-    // list is in hand. A row on its own knows nothing about its neighbours,
-    // and the arrows are entirely about neighbours.
-    let targets: Vec<(Key, TreeMove, Option<SharedString>)> = [
-        Key::Up,
-        Key::Down,
-        Key::Left,
-        Key::Right,
-        Key::Home,
-        Key::End,
-    ]
-    .into_iter()
-    .filter_map(|key| tree_step(rows, index, key).map(|moved| (key, moved)))
-    .map(|(key, moved)| {
-        let id = match moved {
-            TreeMove::To(at) => rows.get(at).map(|row| row.id.clone()),
-            TreeMove::Expand(_) => None,
-        };
-        (key, moved, id)
-    })
-    .collect();
-
-    // Made before the element chain so the chain keeps `cx` for the
-    // chevron's own listener further down.
-    let navigate = cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-        let Some(key) = keyboard::key(event) else {
-            return;
-        };
-        if key == Key::Activate {
+    // Only the selected row carries the tree's keyboard handle, so skip
+    // precomputing neighbour targets and the key listener on every other row.
+    let navigate = selected.then(|| {
+        let key_select = on_select.clone();
+        let key_toggle = on_toggle.clone();
+        let key_id = row.id.clone();
+        let targets: Vec<(Key, TreeMove, Option<SharedString>)> = [
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+        ]
+        .into_iter()
+        .filter_map(|key| tree_step(rows, index, key).map(|moved| (key, moved)))
+        .map(|(key, moved)| {
+            let id = match moved {
+                TreeMove::To(at) => rows.get(at).map(|row| row.id.clone()),
+                TreeMove::Expand(_) => None,
+            };
+            (key, moved, id)
+        })
+        .collect();
+        cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+            let Some(key) = keyboard::key(event) else {
+                return;
+            };
+            if key == Key::Activate {
+                cx.stop_propagation();
+                key_select(this, key_id.clone(), window, cx);
+                cx.notify();
+                return;
+            }
+            let Some((_, moved, target)) =
+                targets.iter().find(|(candidate, _, _)| *candidate == key)
+            else {
+                return;
+            };
             cx.stop_propagation();
-            key_select(this, key_id.clone(), window, cx);
-            cx.notify();
-            return;
-        }
-        let Some((_, moved, target)) = targets.iter().find(|(candidate, _, _)| *candidate == key)
-        else {
-            return;
-        };
-        cx.stop_propagation();
-        match moved {
-            TreeMove::To(_) => {
-                if let Some(target) = target.clone() {
-                    key_select(this, target, window, cx);
+            match moved {
+                TreeMove::To(_) => {
+                    if let Some(target) = target.clone() {
+                        key_select(this, target, window, cx);
+                    }
+                }
+                TreeMove::Expand(open) => {
+                    key_toggle(this, key_id.clone(), *open, window, cx);
                 }
             }
-            TreeMove::Expand(open) => {
-                key_toggle(this, key_id.clone(), *open, window, cx);
-            }
-        }
-        cx.notify();
+            cx.notify();
+        })
     });
 
     div()
@@ -344,7 +343,7 @@ pub fn tree_row<V: ControlHost>(
         // to row, and a handle owned by a row would be destroyed the moment
         // it stopped being the selected one — taking focus with it after a
         // single arrow press.
-        .when(selected, move |el| {
+        .when_some(navigate, move |el, navigate| {
             el.relative()
                 .child(keyboard::ring_for(&focus, 4.0, palette).on_key_down(navigate))
         })

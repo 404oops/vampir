@@ -80,6 +80,22 @@ pub fn ring_for(focus: &FocusHandle, radius: f32, palette: Palette) -> Div {
     dress(div().track_focus(focus), radius, palette)
 }
 
+/// Runs `action` on Space or Enter, stopping propagation and notifying the
+/// host. Shared by every control whose keyboard activation matches its click.
+pub(crate) fn on_activate<V: ControlHost, E: InteractiveElement>(
+    el: E,
+    cx: &mut Context<V>,
+    action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> E {
+    el.on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+        if key(event) == Some(Key::Activate) {
+            cx.stop_propagation();
+            action(this, window, cx);
+            cx.notify();
+        }
+    }))
+}
+
 fn dress<E: InteractiveElement + Styled>(el: E, radius: f32, palette: Palette) -> E {
     let accent = palette.accent;
     el.absolute()

@@ -24,7 +24,7 @@ use gpui::{AnyElement, Subscription, Window, WindowAppearance, prelude::*};
 
 use crate::controls::WidgetContext;
 
-use crate::controls::segmented;
+use crate::controls::segmented_labels;
 use crate::palette::{DEFAULT_SATURATION, MAX_SATURATION, Palette, normalized_saturation};
 use crate::state::{ComboId, ControlHost};
 use crate::swatch::{hue_slider, saturation_slider};
@@ -43,7 +43,7 @@ impl Scheme {
     /// The three, in the order a picker lists them.
     pub const ALL: [Scheme; 3] = [Scheme::System, Scheme::Light, Scheme::Dark];
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Scheme::System => "System",
             Scheme::Light => "Light",
@@ -212,16 +212,15 @@ pub fn system_dark(window: &Window) -> bool {
 /// A segmented control that picks the theme's [`Scheme`]: System, Light or
 /// Dark. Choosing System hands control back to the desktop.
 pub fn scheme_picker<V: ControlHost>(id: ComboId, ctx: WidgetContext<'_, '_, '_, V>) -> AnyElement {
-    let options: Vec<String> = Scheme::ALL
-        .iter()
-        .map(|scheme| scheme.label().to_string())
-        .collect();
-    // Boxed rather than `impl IntoElement`: in the 2024 edition an opaque
-    // return would keep `options` borrowed past the end of this function.
+    const LABELS: [&str; 3] = [
+        Scheme::System.label(),
+        Scheme::Light.label(),
+        Scheme::Dark.label(),
+    ];
     let scheme = ctx.state().theme.scheme.index();
-    segmented(
+    segmented_labels(
         id,
-        &options,
+        &LABELS,
         scheme,
         true,
         ctx,

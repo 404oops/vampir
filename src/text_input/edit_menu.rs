@@ -288,11 +288,7 @@ impl Render for InputMenu {
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| this.leave(window, cx)))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| this.leave(window, cx)))
             .children(menu);
-        if self.controls.animating()
-            || self.controls.menu_opened_at().is_some_and(|opened| {
-                opened.elapsed() < self.controls.scaled(crate::state::COMBO_REVEAL)
-            })
-        {
+        if self.controls.animating() {
             window.request_animation_frame();
         }
         root

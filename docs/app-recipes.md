@@ -2,6 +2,18 @@
 
 This is the app design and layout standard for applications built with Vampir. Read it before composing a window, alongside [Hosting](hosting.md) for the host implementation and [Design](design.md) for the visual rules. The gallery demonstrates the toolkit; copy its layout mechanics and choose the content and controls for the application's task.
 
+## Build a proper app, not a generic stack
+
+Coding agents often default to the safest-looking web pattern: a single vertical column of full-width cards, a dropdown (`combo`) for every exclusive choice, a row of switches, and a decorative header or footer. That produces cramped, scroll-heavy windows that waste desktop width and hide the choices the user needs to compare.
+
+Start from the desktop workflow instead:
+
+1. **Model the real work first.** Keep domain state, validation, persistence and background jobs in the host model outside `render`. Every visible button, shortcut and menu item should run a real operation.
+2. **Use the width of the window.** Lay independent or complementary sections side by side in columns, a master–detail layout, or an asymmetric workspace (a fixed-width sidebar or inspector beside a growing working surface, or a `split_area` + `split_handle` when the user benefits from resizing). Reserve a single narrow column for genuinely small utility windows.
+3. **Reach directly for the right control — do not hesitate on “unconventional” ones.** Desktop toolkits exist so you do not have to force every decision into a dropdown or a button. Use `radio_group` (with `Choice::detail`) whenever 2–5 exclusive options should stay visible or need explanation; use `chip_group` for visible filter bars or sets of 5–20 compact options; use `spinbox` for bounded integers, `collapsible` for secondary settings, `tab_bar_layout` (`Vertical` or `HorizontalUniform`) for dense navigation, and `selectable_list`, `tree_row`, `table_header`/`table_row`, `shortcut_recorder` or `color_pad` whenever the task calls for them.
+4. **Wire the full host lifecycle.** Start with `vampir::run`, register `vampir::bind_keys(cx)`, wrap the root in `vampir::root`, call `controls.focus_root(window, cx)` at startup and before unmounting focused views, choose an intentional `Theme::hue` and `Theme::saturation` in the constructor, and follow the desktop scheme with `observe_appearance`.
+5. **Finish the edges and verify on screen.** Design empty, pending, invalid-input and failure states that preserve user data, then exercise the real binary in both light and dark schemes at its minimum, initial and larger window sizes.
+
 ## Define the recipe before drawing
 
 Choose the main task, the window structure, the controls and the resize behaviour before writing the element tree. Record these decisions briefly in the implementation description; they do not need to become text in the interface. Use these questions for a new app or a substantial layout change; they guide design judgment rather than prescribe one arrangement:
@@ -112,16 +124,18 @@ Decide how columns behave at the minimum width: either they still fit, or the ho
 
 | User decision | Control | Rule |
 |---|---|---|
-| One of a few choices that need to stay visible | `radio_group` | Prefer it when options need explanation or have longer labels; `Choice::detail` carries the explanation. More than about three choices is another reason to use it over segments. |
+| One of a few choices that need to stay visible | `radio_group` | Do not hesitate to use it. Prefer it over `combo` whenever comparing options matters, options need explanation (`Choice::detail`), or labels are too long for `segmented`. |
 | One of two or three short, closely related modes | `segmented` | Labels must fit comfortably together. Do not turn prose into wide segments. |
-| One value from a long or space-constrained list | `combo` | The closed control shows the current value; hiding alternatives is a deliberate trade-off. |
+| One value from a long or space-constrained list | `combo` | The closed control shows the current value; hiding alternatives is a deliberate trade-off, not the default for every exclusive choice. |
 | Independent options | `checkbox` | Each choice stands on its own; several can be checked. |
 | An immediately applied on/off setting | `switch` | Label the state or setting clearly. |
-| Compact selectable tags | `chip_group` | Choose its single- or multiple-selection behaviour for the task. Do not substitute chips for every exclusive setting. |
+| Compact selectable tags or many visible choices | `chip_group` | Ideal for filter bars, tags, or 5–20 compact options worth seeing at once. Choose single or multiple selection to match the task. |
+| Bounded integer value | `spinbox` | Better than a raw text field or slider when exact stepping and direct typing both matter. |
+| Secondary or advanced settings | `collapsible` | Keeps occasional controls out of the primary flow without inventing a separate preferences window. |
 | An operation | `button` or `icon_button` | Use a verb; a row of action buttons is not a substitute for a radio group. |
-| Navigation between pages or documents | `tab_bar` or a navigation list | Keep navigation distinct from a setting's value. |
+| Navigation between pages or documents | `tab_bar` / `tab_bar_layout` or a navigation list | Use `TabBarLayout::Vertical` for a sidebar rail or `HorizontalUniform` for dense closable tabs. Keep navigation distinct from a setting's value. |
 
-Radio buttons are a normal first choice for forms, not an outdated fallback. For example, an export form can put Destination fields in the left column and a Format radio group with descriptions in the right. The export button belongs in the action area; selecting a format changes the value rather than starting the export. A radio group is one tab stop with arrow-key navigation, and the toolkit draws the ring on the current choice. Use the existing widget rather than building selection and focus handling in the host.
+Radio buttons and multi-column layouts are normal first choices for desktop apps, not outdated fallbacks to avoid. For example, an export form can put Destination fields in the left column and a Format `radio_group` with `Choice::detail` explanations in the right, while a batch tool can put a `selectable_list` or `table_row` queue on the left and its active job settings in a column beside it. The primary action button belongs in the action area; selecting a radio option changes the value rather than starting the operation. A `radio_group` is one tab stop with arrow-key navigation, and the toolkit draws the ring on the current choice. Use the existing widget rather than building selection and focus handling in the host.
 
 ## Set window limits and growth
 

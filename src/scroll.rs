@@ -5,8 +5,12 @@
 //! root mouse handlers: the pointer leaves the thin track almost at once,
 //! and every move after that arrives somewhere else entirely.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, Rgba, ScrollHandle, div, linear_color_stop, linear_gradient, point, prelude::*, px,
+    AnyElement, DispatchPhase, Rgba, ScrollHandle, ScrollWheelEvent, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 use crate::state::{ControlState, SWITCH_SLIDE};
@@ -52,6 +56,75 @@ pub struct ScrollbarGeometry {
     pub thumb_len: f32,
     pub thumb_pos: f32,
     pub max_offset: f32,
+}
+
+fn axis_offset(handle: &ScrollHandle, axis: ScrollAxis) -> f32 {
+    match axis {
+        ScrollAxis::Vertical => f32::from(handle.offset().y),
+        ScrollAxis::Horizontal => f32::from(handle.offset().x),
+    }
+}
+
+fn axis_max_offset(handle: &ScrollHandle, axis: ScrollAxis) -> f32 {
+    match axis {
+        ScrollAxis::Vertical => f32::from(handle.max_offset().y),
+        ScrollAxis::Horizontal => f32::from(handle.max_offset().x),
+    }
+}
+
+fn wheel_moved(from: f32, to: f32, max: f32) -> bool {
+    let clamp = |offset: f32| offset.clamp(-max.max(0.0), 0.0);
+    (clamp(from) - clamp(to)).abs() > 0.01
+}
+
+/// Keeps a wheel gesture inside a scrollable element while it has room to
+/// move, handing the event on to any outer scroll container once it reaches
+/// either end (or when its content already fits).
+///
+/// GPUI's built-in `overflow_y_scroll` / `overflow_x_scroll` listener never
+/// stops propagation, so without this a nested scroller — a `text_area` or
+/// `selectable_list` inside a scrolling page — scrolls both containers at
+/// once. Listeners bubble in the reverse of the order they were painted in,
+/// and an element registers its own before its children paint: an out-of-flow
+/// probe inside `element` records the offset before GPUI scrolls it, and
+/// `element`'s `on_scroll_wheel` compares the two and stops propagation only
+/// if the clamped offset actually changed.
+///
+/// Wires [`StatefulInteractiveElement::track_scroll`] onto `element` as well,
+/// so the caller does not need to attach `handle` twice.
+pub fn contain_scroll<E>(element: E, handle: &ScrollHandle, axis: ScrollAxis) -> E
+where
+    E: StatefulInteractiveElement + ParentElement,
+{
+    let wheel_from: Rc<Cell<Option<f32>>> = Rc::default();
+    let probe = {
+        let handle = handle.clone();
+        let wheel_from = wheel_from.clone();
+        canvas(
+            |_, _, _| {},
+            move |_bounds, _state, window, _cx| {
+                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _window, _cx| {
+                    if phase == DispatchPhase::Bubble {
+                        wheel_from.set(Some(axis_offset(&handle, axis)));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    };
+    let handle_after = handle.clone();
+    element
+        .track_scroll(handle)
+        .on_scroll_wheel(move |_event, _window, cx| {
+            let max = axis_max_offset(&handle_after, axis);
+            if let Some(from) = wheel_from.take()
+                && wheel_moved(from, axis_offset(&handle_after, axis), max)
+            {
+                cx.stop_propagation();
+            }
+        })
+        .child(probe)
 }
 
 /// (track start, viewport length, max offset, current offset) along `axis`.
@@ -220,4 +293,29 @@ fn edge_fade(axis: ScrollAxis, at_start: bool, surface: Rgba, opacity: f32) -> A
         (ScrollAxis::Horizontal, false) => fade.right_0().top_0().bottom_0().w(px(SCROLL_FADE)),
     }
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wheel_moved;
+
+    /// A scroller keeps the wheel while it moves and hands it on at its ends,
+    /// so an outer container scrolls once the inner one has nowhere left to go.
+    #[test]
+    fn wheel_is_contained_only_while_scroller_moves() {
+        let max = 300.0;
+        assert!(wheel_moved(-100.0, -140.0, max), "mid-range");
+        assert!(wheel_moved(-290.0, -330.0, max), "arriving at the end");
+        assert!(!wheel_moved(-300.0, -340.0, max), "already at the end");
+        assert!(
+            !wheel_moved(-340.0, -380.0, max),
+            "a second event before the offset is clamped"
+        );
+        assert!(!wheel_moved(0.0, 40.0, max), "already at the start");
+        assert!(wheel_moved(-300.0, -260.0, max), "back from the end");
+        assert!(
+            !wheel_moved(0.0, -40.0, 0.0),
+            "content that fits never moves"
+        );
+    }
 }

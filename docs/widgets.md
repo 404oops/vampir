@@ -8,6 +8,34 @@ Every control animates its changes of state — the switch slides, the tick draw
 
 ## Controls — `vampir::controls`
 
+Controls that do not animate take `Palette` (and `cx` if interactive); controls that animate take `WidgetContext::new(palette, self, cx)` (`ctx`). Exact signatures and enum variants:
+
+```rust
+caption(palette, text)
+fading_text(id, text, &state)                       // text: impl Into<SharedString>
+badge(text, BadgeTone::{Neutral, Accent, Danger}, palette)
+separator(vertical, palette)
+progress_bar(fraction, palette)                     // 0.0..=1.0
+spinner(size, palette)
+button(id, text, ButtonVariant::{Soft, Primary, Danger}, enabled, palette, cx, on_click)
+icon_button(id, icon, label, size, active, enabled, palette, cx, on_click)
+switch(id, checked, label: Option<&str>, enabled, ctx, on_toggle)
+checkbox(id, checked, label: Option<&str>, enabled, ctx, on_toggle)
+radio_group(id, choices: &[Choice], selected, enabled, ctx, on_select)
+segmented(id, options: &[String], selected, enabled, ctx, on_select)
+chip(id, label, selected, enabled, ctx, on_click)
+chip_group(id, options: &[String], ChipSelection::{One(Option<usize>), Many(&[bool])}, enabled, ctx, on_select)
+combo(id, current_index, options: &[String], width: Option<f32>, ctx, on_select)
+slider(id, ratio: f32, SliderTrack::{Continuous, Stepped { stops }}, ctx) // reports via ControlHost::track_dragged
+spinbox(id_prefix, value: i32, min, max, enabled, &edit_input, palette, cx, on_change)
+text_field(&input, palette, window, cx)
+password_field(&input, palette, window, cx)
+text_area(&input, height: Option<f32>, enabled, palette, window, cx)
+search_field(id, &input, palette, window, cx)
+```
+
+Create each `TextInput` once in the host constructor with `TextInput::new(cx, placeholder, multi_line, InputStyle::from_palette(palette, TEXT_SIZE))` and load initial text with `input.set_text(value, cx)`. Mutate `ListSelection` only through `apply(order, SelectionIntent::{Choose { id, extend, toggle }, All, Clear, Activate(id)})` and `retain_visible(order)`, and read it with `contains(id)`, `active()`, `selected_in(order)`, `len()`, and `is_empty()`.
+
 | | |
 |---|---|
 | `caption` | Quiet section label. |

@@ -7,14 +7,14 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
-    ClickEvent, Context, Div, KeyDownEvent, Modifiers, Rgba, SharedString, Window, div, prelude::*,
-    px,
+    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, Modifiers, Rgba, SharedString, Window,
+    div, prelude::*, px,
 };
 
 use crate::controls::{WidgetContext, scrollbar};
 use crate::keyboard::{self, Dismiss, Key};
 use crate::lighting;
-use crate::scroll::{ScrollAxis, scroll_fades};
+use crate::scroll::{ScrollAxis, contain_scroll, scroll_fades};
 use crate::state::{ComboId, ControlHost, SWITCH_SLIDE, Tag};
 
 /// A list gesture, with the item identity rather than its changing position.
@@ -123,15 +123,18 @@ pub fn selectable_list<V: ControlHost, E: IntoElement>(
         ctx.state().focus_root(window, ctx.cx);
     }
     let mut rows = rows.into_iter();
-    let mut list = div()
-        .id(Tag::new((id, "selection-scroll")).element_id())
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .overflow_y_scroll()
-        .restrict_scroll_to_axis()
-        .track_scroll(&scroll);
+    let mut list = contain_scroll(
+        div()
+            .id(Tag::new((id, "selection-scroll")).element_id())
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis(),
+        &scroll,
+        ScrollAxis::Vertical,
+    );
     let mut rendered = 0;
     for (index, content) in rows.by_ref().take(order.len()).enumerate() {
         rendered += 1;
@@ -142,6 +145,7 @@ pub fn selectable_list<V: ControlHost, E: IntoElement>(
                 index,
                 active: index == active,
                 selection,
+                focus: &focus,
             },
             content,
             ctx.reborrow(),
@@ -280,6 +284,7 @@ struct SelectableRow<'a> {
     index: usize,
     active: bool,
     selection: &'a ListSelection,
+    focus: &'a FocusHandle,
 }
 
 fn selectable_row<V: ControlHost>(
@@ -294,21 +299,18 @@ fn selectable_row<V: ControlHost>(
         index,
         active,
         selection,
+        focus,
     } = row;
     let WidgetContext { palette, view, cx } = ctx;
     let row_id = order[index].clone();
     let selected = selection.contains(&row_id);
     let has_selection = !selection.is_empty();
-    let focus = view.control_state().focus(id, cx);
     let click_focus = focus.clone();
     let on = view
         .control_state()
         .blend((id, "selected", &row_id), selected, SWITCH_SLIDE);
     let click_intent = on_intent.clone();
     let click_order = order.clone();
-    let dismiss_intent = on_intent.clone();
-    let dismiss_order = order.clone();
-    let key_order = order.clone();
 
     div()
         .id(Tag::new((id, "row", &row_id)).element_id())
@@ -344,9 +346,12 @@ fn selectable_row<V: ControlHost>(
             cx.notify();
         }))
         .child(content)
-        .when(active, move |el| {
+        .when(active, |el| {
+            let dismiss_intent = on_intent.clone();
+            let dismiss_order = order.clone();
+            let key_order = order.clone();
             el.child(
-                keyboard::ring_for(&focus, crate::controls::CONTROL_RADIUS, palette)
+                keyboard::ring_for(focus, crate::controls::CONTROL_RADIUS, palette)
                     .on_action(cx.listener(move |this, _: &Dismiss, window, cx| {
                         // Nothing selected means nothing here for Escape to
                         // undo, so the root gets it and closes an overlay,

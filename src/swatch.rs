@@ -16,7 +16,7 @@ use gpui::{
 
 use crate::color::{OklchHue, oklch_to_color};
 use crate::controls::{SliderTrack, WidgetContext, slider, track_probe};
-use crate::keyboard::{self, Key, Orientation};
+use crate::keyboard::{self, Orientation};
 use crate::lighting;
 use crate::palette::{MAX_SATURATION, Palette, normalized_saturation};
 use crate::state::{ComboId, ControlHost, MOVE, Tag, TrackAxis};
@@ -85,10 +85,10 @@ pub fn saturation_slider<V: ControlHost>(
     )
 }
 
-/// How many chroma steps the pad paints across. A step of a fortieth of
-/// the range is below what anyone can see.
-const PAD_COLUMNS: usize = 40;
+/// How many sRGB gradient strips the pad paints across. Neighbouring strips
+/// share an endpoint column, so `PAD_STOPS` columns are computed and cached.
 const PAD_GRADIENT_STRIPS: usize = 8;
+const PAD_STOPS: usize = PAD_GRADIENT_STRIPS + 1;
 const MAX_PAD_ROWS: usize = 120;
 
 #[derive(Default)]
@@ -117,11 +117,11 @@ impl PadCache {
             }
         }
         // Cap retained colors even for hosts that do not finish their frames.
-        // Four maximum-size pads hold 300 KiB, independent of hue history.
+        // Four maximum-size pads hold ~69 KiB, independent of hue history.
         if self.entries.len() == 4 {
             self.entries.remove(0);
         }
-        let colors = pad_colors(hue, PAD_COLUMNS, rows);
+        let colors = pad_colors(hue, PAD_STOPS, rows);
         self.entries.push(PadCacheEntry {
             id,
             hue: hue.to_bits(),
@@ -146,11 +146,12 @@ pub(crate) fn pad_rows(height: f32) -> usize {
     ((height / 2.0).ceil().max(1.0) as usize).min(MAX_PAD_ROWS)
 }
 
-fn pad_colors(hue: f64, columns: usize, rows: usize) -> Rc<[Rgba]> {
+fn pad_colors(hue: f64, stops: usize, rows: usize) -> Rc<[Rgba]> {
     let hue = OklchHue::new(hue);
-    let mut colors = Vec::with_capacity(columns * rows);
-    for column in 0..columns {
-        let chroma = (column as f64 + 0.5) / columns as f64 * MAX_CHROMA;
+    let last_stop = (stops - 1).max(1) as f64;
+    let mut colors = Vec::with_capacity(stops * rows);
+    for stop in 0..stops {
+        let chroma = (stop as f64 / last_stop) * MAX_CHROMA;
         for row in 0..rows {
             let lightness = 1.0 - (row as f64 + 0.5) / rows as f64;
             colors.push(hue.color(lightness, chroma));
@@ -165,40 +166,11 @@ fn hue_distance(a: f64, b: f64) -> f64 {
     delta.min(360.0 - delta)
 }
 
-/// Every cell's current bounds and cached fill. Column 0 is the
-/// least chroma and row 0 the most lightness, so the pad reads chroma left
-/// to right and lightness bottom to top. Neighbours share their edges
-/// exactly — the same expression on both sides — so snapping to device
-/// pixels can never open a seam between them.
-#[cfg(test)]
-fn cells_with_colors(
-    bounds: Bounds<Pixels>,
-    colors: &[Rgba],
-    columns: usize,
-    rows: usize,
-) -> impl Iterator<Item = (Bounds<Pixels>, Rgba)> {
-    let x = move |column| bounds.origin.x + bounds.size.width * (column as f32 / columns as f32);
-    let y = move |row| bounds.origin.y + bounds.size.height * (row as f32 / rows as f32);
-    colors
-        .iter()
-        .copied()
-        .enumerate()
-        .map(move |(index, color)| {
-            let column = index / rows;
-            let row = index % rows;
-            (
-                Bounds::from_corners(point(x(column), y(row)), point(x(column + 1), y(row + 1))),
-                color,
-            )
-        })
-}
-
 /// Neighbouring strips share an endpoint colour. sRGB interpolation keeps
 /// every colour inside the display gamut, including at the pad's dark edge.
 fn gradient_cells(
     bounds: Bounds<Pixels>,
     colors: &[Rgba],
-    columns: usize,
     rows: usize,
 ) -> impl Iterator<Item = (Bounds<Pixels>, gpui::Background)> + '_ {
     let x = move |strip| {
@@ -206,15 +178,15 @@ fn gradient_cells(
     };
     let y = move |row| bounds.origin.y + bounds.size.height * (row as f32 / rows as f32);
     (0..PAD_GRADIENT_STRIPS).flat_map(move |strip| {
-        let left = strip * columns / PAD_GRADIENT_STRIPS;
-        let right = ((strip + 1) * columns / PAD_GRADIENT_STRIPS).min(columns - 1);
+        let left = strip * rows;
+        let right = (strip + 1) * rows;
         (0..rows).map(move |row| {
             let bounds =
                 Bounds::from_corners(point(x(strip), y(row)), point(x(strip + 1), y(row + 1)));
             let gradient = linear_gradient(
                 90.0,
-                linear_color_stop(colors[left * rows + row], 0.0),
-                linear_color_stop(colors[right * rows + row], 1.0),
+                linear_color_stop(colors[left + row], 0.0),
+                linear_color_stop(colors[right + row], 1.0),
             )
             .color_space(ColorSpace::Srgb);
             (bounds, gradient)
@@ -283,8 +255,8 @@ pub fn color_pad<V: ControlHost>(
         },
         move |bounds, colors, window, _cx| {
             let Some(colors) = colors else { return };
-            let rows = colors.len() / PAD_COLUMNS;
-            for (cell, gradient) in gradient_cells(bounds, &colors, PAD_COLUMNS, rows) {
+            let rows = colors.len() / PAD_STOPS;
+            for (cell, gradient) in gradient_cells(bounds, &colors, rows) {
                 window.paint_quad(PaintQuad::new(cell).background(gradient));
             }
         },
@@ -404,22 +376,15 @@ pub fn swatch_grid<V: ControlHost>(
                 })
                 .shadow(lighting::raised(palette.is_dark))
                 .relative()
-                .child(
+                .child(keyboard::on_activate(
                     keyboard::ring(
                         Tag::new((id, "swatch-ring", index)).element_id(),
                         5.0,
                         palette,
-                    )
-                    .on_key_down(cx.listener(
-                        move |this, event: &KeyDownEvent, window, cx| {
-                            if keyboard::key(event) == Some(Key::Activate) {
-                                cx.stop_propagation();
-                                key_pick(this, swatch, window, cx);
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )
+                    ),
+                    cx,
+                    move |this, window, cx| key_pick(this, swatch, window, cx),
+                ))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     on_pick(this, swatch, window, cx);
@@ -443,21 +408,12 @@ pub fn hue_wheel(lightness: f64, chroma: f64) -> Vec<Oklch> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PAD_COLUMNS, PAD_GRADIENT_STRIPS, PadCache, cells_with_colors, gradient_cells,
-        hue_distance, pad_colors, pad_rows,
+        PAD_GRADIENT_STRIPS, PAD_STOPS, PadCache, gradient_cells, hue_distance, pad_colors,
+        pad_rows,
     };
     use crate::color::{channels, relative_luminance};
     use gpui::{Bounds, ColorSpace, point, px, size};
     use std::rc::Rc;
-
-    fn pad_cells(
-        bounds: Bounds<gpui::Pixels>,
-        hue: f64,
-        columns: usize,
-        rows: usize,
-    ) -> Vec<(Bounds<gpui::Pixels>, gpui::Rgba)> {
-        cells_with_colors(bounds, &pad_colors(hue, columns, rows), columns, rows).collect()
-    }
 
     #[test]
     fn hue_distance_takes_the_short_arc() {
@@ -475,10 +431,10 @@ mod tests {
         assert!(!Rc::ptr_eq(&first, &changed_hue));
         assert_eq!(
             changed_hue.as_ref(),
-            pad_colors(100.0, PAD_COLUMNS, 70).as_ref()
+            pad_colors(100.0, PAD_STOPS, 70).as_ref()
         );
         let resized = cache.colors("pad", 100.0, 80, 1);
-        assert_eq!(resized.len(), PAD_COLUMNS * 80);
+        assert_eq!(resized.len(), PAD_STOPS * 80);
         assert!(!Rc::ptr_eq(&changed_hue, &resized));
         assert_eq!(cache.entries.len(), 1);
     }
@@ -503,36 +459,11 @@ mod tests {
     }
 
     #[test]
-    fn cells_tile_the_pad_without_gaps_or_overlap() {
-        let bounds = pad();
-        let (columns, rows) = (PAD_COLUMNS, pad_rows(140.0));
-        let cells = pad_cells(bounds, 200.0, columns, rows);
-        assert_eq!(cells.len(), columns * rows);
-        for column in 0..columns {
-            for row in 0..rows {
-                let (cell, _) = cells[column * rows + row];
-                if row + 1 < rows {
-                    let (below, _) = cells[column * rows + row + 1];
-                    assert_eq!(cell.bottom(), below.top());
-                }
-                if column + 1 < columns {
-                    let (right, _) = cells[(column + 1) * rows + row];
-                    assert_eq!(cell.right(), right.left());
-                }
-            }
-        }
-        let (first, _) = cells[0];
-        let (last, _) = cells[cells.len() - 1];
-        assert_eq!(first.origin, bounds.origin);
-        assert_eq!(last.bottom_right(), bounds.bottom_right());
-    }
-
-    #[test]
     fn gradient_strips_tile_the_pad_in_srgb() {
         let bounds = pad();
         let rows = pad_rows(140.0);
-        let colors = pad_colors(200.0, PAD_COLUMNS, rows);
-        let strips: Vec<_> = gradient_cells(bounds, &colors, PAD_COLUMNS, rows).collect();
+        let colors = pad_colors(200.0, PAD_STOPS, rows);
+        let strips: Vec<_> = gradient_cells(bounds, &colors, rows).collect();
         assert_eq!(strips.len(), PAD_GRADIENT_STRIPS * rows);
         assert!(
             strips
@@ -544,34 +475,44 @@ mod tests {
             let last = strips[strip * rows + rows - 1].0;
             assert_eq!(first.top(), bounds.top());
             assert_eq!(last.bottom(), bounds.bottom());
+            for row in 0..rows - 1 {
+                assert_eq!(
+                    strips[strip * rows + row].0.bottom(),
+                    strips[strip * rows + row + 1].0.top()
+                );
+            }
             if strip > 0 {
                 assert_eq!(strips[(strip - 1) * rows].0.right(), first.left());
             }
         }
+        assert_eq!(strips[0].0.origin, bounds.origin);
+        assert_eq!(
+            strips[strips.len() - 1].0.bottom_right(),
+            bounds.bottom_right()
+        );
     }
 
     #[test]
     fn lightness_runs_bottom_to_top_and_chroma_left_to_right() {
         let rows = pad_rows(140.0);
-        let cells = pad_cells(pad(), 30.0, PAD_COLUMNS, rows);
-        let luminance =
-            |column: usize, row: usize| relative_luminance(cells[column * rows + row].1);
+        let colors = pad_colors(30.0, PAD_STOPS, rows);
+        let luminance = |stop: usize, row: usize| relative_luminance(colors[stop * rows + row]);
         assert!(luminance(0, 0) > luminance(0, rows / 2));
         assert!(luminance(0, rows / 2) > luminance(0, rows - 1));
-        // The leftmost column is a near grey, the rightmost is the hue in
+        // The leftmost stop is neutral grey, the rightmost is the hue in
         // full: the spread of its channels is what chroma looks like in sRGB.
-        let spread = |column: usize| {
-            let [r, g, b, _] = channels(cells[column * rows + rows / 2].1);
+        let spread = |stop: usize| {
+            let [r, g, b, _] = channels(colors[stop * rows + rows / 2]);
             r.max(g).max(b) - r.min(g).min(b)
         };
         assert!(spread(0) < 0.05);
-        assert!(spread(PAD_COLUMNS - 1) > 0.3);
+        assert!(spread(PAD_STOPS - 1) > 0.3);
     }
 
     #[test]
     fn every_cell_is_a_displayable_colour() {
         for hue in [0.0, 97.0, 180.0, 264.0, 350.0] {
-            for (_, color) in pad_cells(pad(), hue, PAD_COLUMNS, pad_rows(140.0)) {
+            for &color in pad_colors(hue, PAD_STOPS, pad_rows(140.0)).as_ref() {
                 for channel in channels(color) {
                     assert!((0.0..=1.0).contains(&channel), "hue {hue}: {channel}");
                 }
